@@ -106,7 +106,7 @@ For every replayed FLUSH/FUA prefix across all nine scenarios, the harness runs
 The resulting canonical JSON evidence file (`record_version = 1`, integer counts only,
 `zero_violations = true`, verified by `python/tests/test_certification_record.py` against
 `CERTIFIED_ALLOWLIST`) is stored in the project's `records` repository
-(`<date>-ext4-linux-<kernel>.json`):
+(`docs/certification/[<feature>/]<date>-ext4-linux-<kernel>.json`):
 
 | Top-level JSON field | Type and schema constraint |
 |---|---|

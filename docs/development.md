@@ -143,10 +143,16 @@ just certify --all --accel kvm --record /tmp/atoms-certification
 
 When recertifying after a host kernel upgrade (`chore/recertify-<kernel>`):
 
-1. Run the full 9-scenario sweep with `--record "$RECORDS_DIR/docs/certification"` and commit the
-   new `<date>-ext4-linux-<kernel>.json` file in `records`.
-2. Update `CERTIFIED_ALLOWLIST` in `python/src/atoms/fs/volume.py` to reference the new
-   kernel identifier and `certification_ref` (`<date>-ext4-linux-<kernel>.json`).
-3. Run `just check` and `just test-full` on the newly certified host, confirming
-   `test_certification_record_matches_the_production_allowlist` passes against the new record
+1. A kernel upgrade invalidates every `CERTIFIED_ALLOWLIST` entry, and the sweep certifies only
+   the volume of the host it runs on, so each certified configuration needs its own sweep on a
+   host with that volume. Run the full 9-scenario sweep with
+   `--record "$RECORDS_DIR/docs/certification"` and commit the new
+   `<date>-ext4-linux-<kernel>.json` file in `records`. When that basename would collide with
+   another configuration's record, record into a subdirectory named for what sets the
+   configuration apart (`--record "$RECORDS_DIR/docs/certification/64bit"`), never for the host.
+2. Update each entry in `CERTIFIED_ALLOWLIST` in `python/src/atoms/fs/volume.py` to reference the
+   new kernel identifier and its record's path as `certification_ref`
+   (`docs/certification/[<feature>/]<date>-ext4-linux-<kernel>.json`).
+3. Run `just check` and `just test-full` on each newly certified host, confirming
+   `test_certification_record_matches_the_production_allowlist` passes against the new records
    before merging the branch.
