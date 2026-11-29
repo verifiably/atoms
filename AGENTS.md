@@ -18,20 +18,20 @@ vendored `tools/tt`. It sets `automatic_broad = false`: the broad targets below 
 skipped locally unless forced, and hosted CI is the routine broad verification.
 `just test-one <pytest args>` is the focused route (paths relative to `python/`).
 `just check-hygiene` (ops-check, ops-docs check, `tasks check`, and
-`python/tools/check_doc_links.py`) always runs. The broad targets, which a policy may
-skip and record as skipped, never passed, are `check-code` (ruff, pyright), `test` (the
+`python/tools/check_doc_links.py`) and `check-code` (ruff, pyright) always run. The broad
+targets, which a policy may skip and record as skipped, never passed, are `test` (the
 full suite, including the suites the fast loop excludes; it forwards pytest arguments, as
 in `just test -rs`), `test-fast` (testmon on xdist workers sized by `host-budget run`,
 excluding the kill-matrix, persistence-cut and exerciser suites) and `ci-python`.
 `just check` runs hygiene then `check-code`, and `just gate` runs `check` then `test`.
 Force broad work deliberately with
-`just test-full [pytest args]` or `TT_FORCE=1 just check`. The pre-commit hook runs
+`just test-full [pytest args]`. The pre-commit hook runs
 hygiene then `check-code`. The pre-push hook takes `hook-pre-push-fast` (hygiene,
 `check-code`, `test-fast`) when the push goes to `origin` and every pushed ref matches
 `ci_suite_refs` (`refs/heads/*`, `refs/tags/v*`), and `hook-pre-push` (hygiene,
 `check-code`, `test`) otherwise, warning when policy skips that suite. Either way only
-hygiene runs unforced. Hook timers cover hygiene only (earlier `hook-*` timings also
-covered the code checks and suite, so the series are not comparable). Hosted CI
+hygiene and `check-code` run unforced. Hook timers cover hygiene only (earlier `hook-*`
+timings also covered the code checks and suite, so the series are not comparable). Hosted CI
 (`.github/workflows/ci.yml`) runs `just ci-python`, forced, on every pushed branch and,
 through `release.yml`, on release tags, and checks its JUnit against pytest's
 collection. The suite runs on xdist workers sized by `host-budget` (hostkit), so no test may

@@ -31,14 +31,14 @@ QEMU crash-certification harness under `python/tools/certify/`:
 
 Every `just` recipe runs through the timing and policy wrapper `tools/tt`, configured by
 `.tt.toml` at the repository root (`automatic_broad = false`). Under that policy, mandatory
-hygiene always runs locally while broad code checks and full-suite runs are skipped unless forced
+hygiene and the code checks always run locally while full-suite runs are skipped unless forced
 or run in hosted CI:
 
 | Command | Scope | Policy behavior |
 |---|---|---|
 | `just check-hygiene` | Runs `python3 tools/ops-check`, `python3 tools/ops-docs check`, `tasks check`, and `python3 python/tools/check_doc_links.py`. | Always runs (mandatory on every `pre-commit` and `pre-push`). |
 | `just test-one <pytest args>` | Runs `pytest` on focused files, tests, or `-k` expressions (paths relative to `python/`, e.g. `just test-one tests/test_compiler_structure.py`). | Always runs; primary inner-loop verification command. |
-| `just check-code` | Runs `ruff check` and `pyright` inside `python/`. | Broad target; force locally with `TT_FORCE=1 just check-code` or `TT_FORCE=1 just check`. |
+| `just check-code` | Runs `ruff check` and `pyright` inside `python/`. | Always runs (on every `pre-commit` and `pre-push`, and in `just check`). |
 | `just test-fast` | Runs `pytest --testmon` across xdist workers sized by `host-budget run`, excluding the three long subprocess suites (`test_coordinator_kill_matrix.py`, `test_persistence_cut_matrix.py`, `test_exerciser.py`). | Broad target; force with `TT_FORCE=1 just test-fast`. |
 | `just test` / `just test-full` | Runs the complete pytest suite across `xdist` workers sized by `host-budget run` (`-n auto --dist worksteal`). | `just test` obeys `.tt.toml`; `just test-full [pytest args]` forces the full suite unconditionally. |
 | `just docs` | Runs `python3 tools/ops-docs write` to regenerate the `ops:identity` and `ops:family` regions in `README.md` and `AGENTS.md` from `identity.toml` and `tools/family.toml`. | Always runs when invoked. |
@@ -146,6 +146,6 @@ When recertifying after a host kernel upgrade (`chore/recertify-<kernel>`):
    new `<date>-ext4-linux-<kernel>.json` file in `records`.
 2. Update `CERTIFIED_ALLOWLIST` in `python/src/atoms/fs/volume.py` to reference the new
    kernel identifier and `certification_ref` (`<date>-ext4-linux-<kernel>.json`).
-3. Run `TT_FORCE=1 just check` and `just test-full` on the newly certified host, confirming
+3. Run `just check` and `just test-full` on the newly certified host, confirming
    `test_certification_record_matches_the_production_allowlist` passes against the new record
    before merging the branch.
