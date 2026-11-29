@@ -114,13 +114,33 @@ CERTIFIED_ALLOWLIST = DurabilityAllowlist(
                 certification_ref=(
                     "docs/certification/2026-11-29-ext4-linux-7.3.6-arch1-1.json"
                 ),
-            )
+            ),
+            AllowlistEntry(
+                configuration=VolumeConfiguration(
+                    backend_id="linux",
+                    backend_revision="linux-4",
+                    kernel_identifier="7.3.6-arch1-1",
+                    filesystem_type="ext4",
+                    barrier_options=("async", "barrier=1", "commit=5", "data=ordered"),
+                    durability_features=(
+                        "compat=0x3c",
+                        "incompat=0x2c6",
+                        "ro_compat=0x46b",
+                    ),
+                ),
+                storage=StorageProfile(profile_id="flush-honoring-disk.v1"),
+                certification_ref=(
+                    "docs/certification/64bit/2026-11-29-ext4-linux-7.3.6-arch1-1.json"
+                ),
+            ),
         }
     )
 )
 """Populated by the crash-certification run (records live under docs/certification/
-in the project's records repository). Recertification after a kernel or
-backend-revision change: python -m tools.certify run --all."""
+in the project's records repository; a record whose basename would collide with
+another's sits in a subdirectory named for its configuration, such as 64bit/). Each entry matches exactly; a host whose
+volume differs in any field needs its own certified entry. Recertification after a
+kernel or backend-revision change: python -m tools.certify run --all."""
 
 
 # Per-filesystem barrier-relevant options: the exact mountinfo field each is read

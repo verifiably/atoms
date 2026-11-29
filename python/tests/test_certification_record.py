@@ -367,7 +367,11 @@ def _resolve_certification_ref(
     effective_env = os.environ if env is None else env
     explicit_dir = effective_env.get("ATOMS_CERTIFICATION_DIR")
     if explicit_dir:
-        return Path(explicit_dir) / Path(certification_ref).name
+        # The directory stands for docs/certification: a ref keeps its path below
+        # it, so records that share a basename stay bound to their own entries.
+        return Path(explicit_dir) / Path(certification_ref).relative_to(
+            "docs/certification"
+        )
 
     if (root / "docs" / "certification").is_dir():
         return root / certification_ref
@@ -437,9 +441,14 @@ def _resolve_certification_ref(
 
 
 def test_certification_record_matches_the_production_allowlist() -> None:
-    assert len(CERTIFIED_ALLOWLIST.entries) == 1
-    for entry in CERTIFIED_ALLOWLIST.entries:
-        record = _resolve_certification_ref(entry.certification_ref)
+    assert len(CERTIFIED_ALLOWLIST.entries) == 2
+    records = {
+        entry: _resolve_certification_ref(entry.certification_ref)
+        for entry in CERTIFIED_ALLOWLIST.entries
+    }
+    resolved = [record for record in records.values() if record is not None]
+    assert len(set(resolved)) == len(resolved)
+    for entry, record in records.items():
         if record is None:
             pytest.skip(
                 f"certification record {entry.certification_ref} is not present in this checkout "
@@ -477,8 +486,9 @@ def test_resolve_certification_ref_uses_explicit_env_dir_when_file_exists(
 ) -> None:
     env_dir = tmp_path / "cert"
     env_dir.mkdir()
-    ref = next(iter(CERTIFIED_ALLOWLIST.entries)).certification_ref
-    expected = env_dir / Path(ref).name
+    ref = _refs_by_incompat()["incompat=0x2c6"]
+    expected = env_dir / "64bit" / Path(ref).name
+    expected.parent.mkdir()
     expected.write_text("{}\n", encoding="utf-8")
 
     resolved = _resolve_certification_ref(
@@ -489,19 +499,92 @@ def test_resolve_certification_ref_uses_explicit_env_dir_when_file_exists(
     assert resolved == expected
 
 
+def _refs_by_incompat() -> dict[str, str]:
+    return {
+        next(
+            f for f in e.configuration.durability_features if f.startswith("incompat=")
+        ): e.certification_ref
+        for e in CERTIFIED_ALLOWLIST.entries
+    }
+
+
+def test_certified_refs_share_a_basename_but_not_a_path() -> None:
+    refs = _refs_by_incompat()
+    assert sorted(refs) == ["incompat=0x246", "incompat=0x2c6"]
+    plain, wide = refs["incompat=0x246"], refs["incompat=0x2c6"]
+    assert Path(plain).name == Path(wide).name
+    assert plain == "docs/certification/2026-11-29-ext4-linux-7.3.6-arch1-1.json"
+    assert wide == (
+        "docs/certification/64bit/2026-11-29-ext4-linux-7.3.6-arch1-1.json"
+    )
+
+
+def test_explicit_env_dir_binds_each_configuration_to_its_own_record(
+    tmp_path: Path,
+) -> None:
+    env_dir = tmp_path / "cert"
+    refs = _refs_by_incompat()
+    env = {"ATOMS_CERTIFICATION_DIR": str(env_dir), "PATH": ""}
+    resolved = {
+        incompat: _resolve_certification_ref(ref, root=tmp_path / "root", env=env)
+        for incompat, ref in refs.items()
+    }
+    assert resolved == {
+        "incompat=0x246": env_dir / Path(refs["incompat=0x246"]).name,
+        "incompat=0x2c6": env_dir / "64bit" / Path(refs["incompat=0x2c6"]).name,
+    }
+
+
+def test_explicit_env_dir_refuses_a_ref_outside_the_certification_dir(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError):
+        _resolve_certification_ref(
+            "docs/notes/2026-11-29-ext4-linux-7.3.6-arch1-1.json",
+            root=tmp_path / "root",
+            env={"ATOMS_CERTIFICATION_DIR": str(tmp_path / "cert"), "PATH": ""},
+        )
+
+
+def test_discovered_records_dir_binds_each_configuration_to_its_own_record(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    records_dir = tmp_path / "records" / "atoms"
+    records_dir.mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    payload = json.dumps({"project": {"records": str(records_dir)}})
+    _write_tasks_stub(bin_dir, f"printf '%s\\n' '{payload}'")
+    refs = _refs_by_incompat()
+    resolved = {
+        incompat: _resolve_certification_ref(
+            ref, root=root, env={"PATH": str(bin_dir)}
+        )
+        for incompat, ref in refs.items()
+    }
+    assert resolved == {
+        "incompat=0x246": records_dir / refs["incompat=0x246"],
+        "incompat=0x2c6": records_dir / refs["incompat=0x2c6"],
+    }
+    assert resolved["incompat=0x2c6"] == (
+        records_dir / "docs" / "certification" / "64bit" / Path(refs["incompat=0x2c6"]).name
+    )
+
+
 def test_resolve_certification_ref_returns_missing_path_under_explicit_env_dir_so_caller_fails(
     tmp_path: Path,
 ) -> None:
     env_dir = tmp_path / "cert"
     env_dir.mkdir()
-    ref = next(iter(CERTIFIED_ALLOWLIST.entries)).certification_ref
+    ref = _refs_by_incompat()["incompat=0x2c6"]
 
     resolved = _resolve_certification_ref(
         ref,
         root=tmp_path / "root",
         env={"ATOMS_CERTIFICATION_DIR": str(env_dir), "PATH": ""},
     )
-    assert resolved == env_dir / Path(ref).name
+    assert resolved == env_dir / "64bit" / Path(ref).name
     assert resolved is not None
     with pytest.raises(FileNotFoundError):
         resolved.read_text(encoding="utf-8")
@@ -517,7 +600,7 @@ def test_resolve_certification_ref_returns_missing_path_under_discovered_records
     bin_dir = tmp_path / "bin"
     payload = json.dumps({"project": {"records": str(records_dir)}})
     _write_tasks_stub(bin_dir, f"printf '%s\\n' '{payload}'")
-    ref = next(iter(CERTIFIED_ALLOWLIST.entries)).certification_ref
+    ref = _refs_by_incompat()["incompat=0x2c6"]
 
     resolved = _resolve_certification_ref(
         ref,
@@ -535,7 +618,7 @@ def test_resolve_certification_ref_returns_none_when_records_unavailable(
 ) -> None:
     root = tmp_path / "root"
     root.mkdir()
-    ref = next(iter(CERTIFIED_ALLOWLIST.entries)).certification_ref
+    ref = _refs_by_incompat()["incompat=0x2c6"]
 
     assert _resolve_certification_ref(ref, root=root, env={"PATH": ""}) is None
 
@@ -569,7 +652,7 @@ def test_resolve_certification_ref_ignores_ambient_pretty_format(
         + payload
         + "' ;; *) printf 'pretty output\\n' ;; esac",
     )
-    ref = next(iter(CERTIFIED_ALLOWLIST.entries)).certification_ref
+    ref = _refs_by_incompat()["incompat=0x2c6"]
 
     resolved = _resolve_certification_ref(
         ref,
@@ -584,7 +667,7 @@ def test_resolve_certification_ref_raises_on_corrupt_tasks_output(
 ) -> None:
     root = tmp_path / "root"
     root.mkdir()
-    ref = next(iter(CERTIFIED_ALLOWLIST.entries)).certification_ref
+    ref = _refs_by_incompat()["incompat=0x2c6"]
 
     bin_bad_json = tmp_path / "bin-bad-json"
     _write_tasks_stub(bin_bad_json, "printf 'not-json\\n'")

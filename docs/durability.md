@@ -47,10 +47,14 @@ configuration for both roots and construct a `VolumeConfiguration` (`atoms.fs.vo
   production profile has `profile_id = "flush-honoring-disk.v1"` and contract
   `"completed FLUSH makes all previously completed writes durable; a completed FUA write is durable at completion"`.
 - `CERTIFIED_ALLOWLIST` (`atoms.fs.volume`) pairs each accepted
-  `(VolumeConfiguration, StorageProfile)` tuple with its `certification_ref`
-  (`<date>-ext4-linux-<kernel>.json`). Any mismatch on kernel release, filesystem type, mount
-  barrier options, ext4 feature masks, or storage profile raises `CapabilityUnavailable` before
-  the coordinator opens `atoms.db` or mutates `project_root`.
+  `(VolumeConfiguration, StorageProfile)` tuple with its `certification_ref`, the record's path
+  in the records repository (`docs/certification/<date>-ext4-linux-<kernel>.json`, or
+  `docs/certification/<feature>/<date>-ext4-linux-<kernel>.json`, a subdirectory named for what
+  sets the configuration apart, when another record has the same basename). Each entry matches exactly: any mismatch on kernel release, filesystem type,
+  mount barrier options, ext4 feature masks, or storage profile against every entry raises
+  `CapabilityUnavailable` before the coordinator opens `atoms.db` or mutates `project_root`. Two
+  entries are certified, both on Linux `7.3.6-arch1-1` ext4 over `flush-honoring-disk.v1`:
+  `incompat=0x246` and `incompat=0x2c6` (the latter with `64bit`), each with its own record.
 
 ## SQLite-WAL probe
 
@@ -135,7 +139,7 @@ artifact immediately.
 
 - **Certified production tuple:** Linux (`backend_id = "linux"`, `backend_revision = "linux-4"`)
   on non-casefold `ext4` mounted with `barrier=1,data=ordered` over `flush-honoring-disk.v1`
-  storage, for the kernel release pinned in `CERTIFIED_ALLOWLIST`.
+  storage, for the kernel release and ext4 feature masks of each `CERTIFIED_ALLOWLIST` entry.
 - **Uncertified Linux configurations:** Other kernels, `xfs` or `btrfs` volumes (supported for
   functional developer testing via `.atoms-test-volume`, not production allowlisted), `nobarrier`
   mounts, and casefold-enabled (`+F`) directories are refused at runtime by `certify_volume` or

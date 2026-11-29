@@ -67,10 +67,11 @@ Two additional optional environment variables control specialized test fixtures:
 - **`ATOMS_CASEFOLD_VOLUME`** — path to a writable directory on an `ext4` volume formatted with
   `-O casefold`, used by `python/tests/test_fs_resolve_casefold.py` to test kernel
   `FS_CASEFOLD_FL` rejection on live casefold directories. When unset, those 7 tests skip cleanly.
-- **`ATOMS_CERTIFICATION_DIR`** — path to a directory containing
-  `<date>-ext4-linux-<kernel>.json` certification records, used by
-  `python/tests/test_certification_record.py` when neither an in-tree certification
-  directory nor a local `records` checkout is present.
+- **`ATOMS_CERTIFICATION_DIR`** — path to a directory laid out like the records repository's
+  `docs/certification/` (each `certification_ref` resolves to its path below that directory, so
+  `docs/certification/64bit/<name>.json` reads `<dir>/64bit/<name>.json`), used by
+  `python/tests/test_certification_record.py` in place of an in-tree certification
+  directory or a local `records` checkout.
 
 On the certified developer host (whose kernel and ext4 mount match `CERTIFIED_ALLOWLIST`),
 coordinator tests exercise the production volume allowlist directly. On uncertified kernels or

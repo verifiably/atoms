@@ -260,7 +260,7 @@ def test_bind_requires_a_keyword_only_allowlist_with_no_default():
 
 
 def test_certified_allowlist_population_is_deliberate():
-    assert len(CERTIFIED_ALLOWLIST.entries) == 1
+    assert len(CERTIFIED_ALLOWLIST.entries) == 2
 
 
 _BIND_PROJECT_VOLUME_TARGETS = {
@@ -467,7 +467,7 @@ def test_the_production_bind_call_passes_the_certified_allowlist():
     assert "atoms.fs.volume.CERTIFIED_ALLOWLIST" in _resolved_imports(
         tree, package="atoms.coordinator"
     )
-    assert len(CERTIFIED_ALLOWLIST.entries) == 1
+    assert len(CERTIFIED_ALLOWLIST.entries) == 2
 
 
 def test_verified_child_path_is_not_exported():

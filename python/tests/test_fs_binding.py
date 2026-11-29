@@ -17,7 +17,12 @@ from atoms.fs import volume as volume_module
 from atoms.fs.binding import ProjectBinding, VolumeEvidence, bind_project_volume
 from atoms.fs.bootstrap import close_layout, reclaim_probe_survivors
 from atoms.fs.lock import acquire_project_lock
-from atoms.fs.volume import CERTIFIED_ALLOWLIST, DurabilityAllowlist
+from atoms.fs.volume import (
+    CERTIFIED_ALLOWLIST,
+    AllowlistEntry,
+    DurabilityAllowlist,
+    StorageProfile,
+)
 from tests.fs_support import (
     make_bound_volume,
     make_fake_backend,
@@ -115,20 +120,64 @@ def test_empty_allowlist_refuses(
         )
 
 
-def test_certified_allowlist_is_the_production_singleton():
-    assert len(CERTIFIED_ALLOWLIST.entries) == 1
+def _certified_by_incompat() -> dict[str, AllowlistEntry]:
+    return {
+        next(
+            f for f in e.configuration.durability_features if f.startswith("incompat=")
+        ): e
+        for e in CERTIFIED_ALLOWLIST.entries
+    }
 
 
-def test_certified_allowlist_refuses_mismatched_feature_masks():
-    entry = next(iter(CERTIFIED_ALLOWLIST.entries))
-    mismatched = dataclasses.replace(
-        entry.configuration,
-        durability_features=(
-            "compat=0x3d",
-            *entry.configuration.durability_features[1:],
-        ),
-    )
-    assert CERTIFIED_ALLOWLIST.match(mismatched, entry.storage) is None
+def test_certified_allowlist_holds_exactly_the_two_certified_hosts():
+    by_incompat = _certified_by_incompat()
+    assert len(CERTIFIED_ALLOWLIST.entries) == 2
+    assert sorted(by_incompat) == ["incompat=0x246", "incompat=0x2c6"]
+    assert len({e.certification_ref for e in CERTIFIED_ALLOWLIST.entries}) == 2
+
+
+def test_each_certified_configuration_matches_its_own_entry():
+    for entry in CERTIFIED_ALLOWLIST.entries:
+        equal = dataclasses.replace(entry.configuration)
+        assert CERTIFIED_ALLOWLIST.match(equal, entry.storage) is entry
+
+
+@pytest.mark.parametrize("incompat", ["incompat=0x246", "incompat=0x2c6"])
+@pytest.mark.parametrize(
+    "field_name, value",
+    [
+        ("durability_features", ("compat=0x3d",)),
+        ("durability_features", ("incompat=0x2c4",)),
+        ("durability_features", ("incompat=0x2c7",)),
+        ("kernel_identifier", "7.3.7-arch1-1"),
+        ("barrier_options", ("async", "barrier=1", "commit=30", "data=ordered")),
+        ("backend_revision", "linux-5"),
+    ],
+)
+def test_certified_allowlist_refuses_an_unlisted_near_match(
+    incompat: str, field_name: str, value: str | tuple[str, ...]
+):
+    entry = _certified_by_incompat()[incompat]
+    if field_name == "durability_features":
+        assert isinstance(value, tuple)
+        (feature,) = value
+        prefix = feature.split("=")[0] + "="
+        value = tuple(
+            feature if f.startswith(prefix) else f
+            for f in entry.configuration.durability_features
+        )
+        assert value != entry.configuration.durability_features
+    near = dataclasses.replace(entry.configuration, **{field_name: value})
+    assert CERTIFIED_ALLOWLIST.match(near, entry.storage) is None
+
+
+@pytest.mark.parametrize("incompat", ["incompat=0x246", "incompat=0x2c6"])
+def test_certified_allowlist_refuses_a_certified_configuration_on_other_storage(
+    incompat: str,
+):
+    entry = _certified_by_incompat()[incompat]
+    other = StorageProfile(profile_id="flush-honoring-disk.v2")
+    assert CERTIFIED_ALLOWLIST.match(entry.configuration, other) is None
 
 
 def test_refusal_reclaims_existing_debris_but_writes_nothing_new(
