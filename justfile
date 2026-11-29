@@ -3,10 +3,10 @@
 # `just test-full` forces it past policy. Gates: `just check` (check-hygiene, then
 # check-code) and `just gate` (check, then test).
 # Execution policy comes from .tt.toml (absent: enabled). Broad targets (test,
-# test-fast, check-code, ci-python) may be skipped by it and are recorded as skipped;
-# check-hygiene always runs. Hosted CI runs the forced suite on every pushed branch.
-# The git hooks in .githooks/ call the `hook-*` recipes, which time the hygiene under
-# their own target names and then run the broad children, each recorded on its own.
+# test-fast, ci-python) may be skipped by it and are recorded as skipped;
+# check-hygiene and check-code always run. Hosted CI runs the forced suite on every
+# pushed branch. The git hooks in .githooks/ call the `hook-*` recipes, which time the
+# hygiene under their own target names and then run the children, each recorded on its own.
 # Every recipe runs through the vendored timing wrapper tools/tt (source of truth: ops
 # bin/tt) so the run is recorded. Reference: ops docs/tooling.md, ops
 # docs/test-execution-policy.md.
@@ -43,8 +43,8 @@ xdist := "-n auto --dist worksteal"
 fast_cmd := "cd python && uv run --frozen pytest -v --testmon --ignore=tests/test_coordinator_kill_matrix.py --ignore=tests/test_persistence_cut_matrix.py --ignore=tests/test_exerciser.py " + xdist
 test_cmd := "cd python && uv run --frozen pytest " + xdist
 one_cmd := "cd python && uv run --frozen pytest"
-# Hygiene always runs; the code checks (ruff, pyright) are a broad target that tt policy
-# governs. They are kept apart so a policy skip never suppresses hygiene.
+# Hygiene and the code checks (ruff, pyright) both always run. They are kept apart so
+# each records its own timing and a hygiene failure stops before the code checks.
 check_hygiene_cmd := "python3 tools/ops-check && python3 tools/ops-docs check && tasks check && python3 python/tools/check_doc_links.py"
 check_code_cmd := "cd python && uv run --frozen ruff check && uv run --frozen pyright"
 # Hygiene minus `tasks check`, whose binary is not on a runner, then the code checks;
@@ -83,7 +83,7 @@ test-full *args:
 check-hygiene:
     {{tt}} check-hygiene -- sh -c '{{check_hygiene_cmd}}'
 
-# Seconds: ruff and pyright. A broad target.
+# Seconds: ruff and pyright. Always runs.
 check-code:
     {{tt}} check-code -- sh -c '{{check_code_cmd}}'
 
@@ -110,8 +110,8 @@ docs:
 certify *args:
     {{tt}} certify -- host-budget run -- sh -c 'cd python && uv run --frozen python -m tools.certify run --jobs "$OPS_WORKERS" "$@"' certify {{args}}
 
-# Hook timers cover the mandatory hygiene only; the broad children record their own runs
-# (or policy skips) under their own targets.
+# Hook timers cover the mandatory hygiene only; the children (check-code and the suites)
+# record their own runs, or the suites' policy skips, under their own targets.
 hook-pre-commit:
     {{tt}} hook-pre-commit -- sh -c '{{check_hygiene_cmd}}'
     just check-code
