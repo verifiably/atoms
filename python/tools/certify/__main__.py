@@ -384,13 +384,61 @@ def _run_scenarios(
     return 0
 
 
+def _run_focus(workload: str, target: Path, acceleration: str) -> int:
+    configuration = _target_configuration(target)
+    if configuration.filesystem_type != "ext4":
+        raise RuntimeError(f"focus target is not ext4: {configuration.filesystem_type}")
+    missing = prerequisites.check()
+    if missing:
+        raise RuntimeError(f"missing certification prerequisites: {', '.join(missing)}")
+    masks = _feature_masks(configuration)
+    with tempfile.TemporaryDirectory(prefix="atoms-certify-focus-") as temporary:
+        work = Path(temporary)
+        initramfs = _build_guest_initramfs(work)
+        result = guest.run(
+            Path("/boot/vmlinuz-linux"),
+            initramfs,
+            build_log_image(work / "data.img", 128),
+            build_log_image(work / "log.img", 512),
+            shared_root=Path("/"),
+            guest_arguments=(
+                "--focus", workload,
+                "--compat", str(masks.compat),
+                "--incompat", str(masks.incompat),
+                "--ro-compat", str(masks.ro_compat),
+                "--mount-options", _mount_options(configuration),
+            ),
+            acceleration=acceleration,
+        )
+    if fatal := next((row for row in result.records if "fatal" in row), None):
+        raise guest.GuestRunError(f"guest reported a fatal focus error: {fatal}")
+    summaries = [row for row in result.records if row.get("workload") == workload]
+    if len(summaries) != 1:
+        raise guest.GuestRunError("guest did not report one focus summary")
+    summary = summaries[0]
+    _guest_harness_evidence(summary, configuration)
+    _qemu_cache_mode(result.command)
+    windows = summary.get("windows")
+    names = {"before_item_2", "item_2_to_return", "after_return"}
+    if (
+        not isinstance(windows, dict)
+        or windows.keys() != names
+        or any(type(value) is not int or value <= 0 for value in windows.values())
+        or sum(windows.values()) != _row_count(summary, "prefixes")
+    ):
+        raise guest.GuestRunError("focus summary does not account for all three prefix windows")
+    print("FOCUS-JSON:" + json.dumps(summary, ensure_ascii=True, sort_keys=True), flush=True)
+    return int(_row_count(summary, "violations") != 0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "command", choices=("check", "build-replay", "self-check", "self-test", "target", "run")
+        "command", choices=("check", "build-replay", "self-check", "self-test", "target", "run", "focus")
     )
     parser.add_argument("path", nargs="?", type=Path)
     parser.add_argument("--scenario")
+    parser.add_argument("--workload")
     parser.add_argument("--all", action="store_true", dest="all_scenarios")
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument(
@@ -406,6 +454,18 @@ def main() -> int:
         parser.error("--jobs requires run and a positive integer")
     if args.record is not None and args.command != "run":
         parser.error("--record is accepted only by run")
+    if args.workload is not None and args.command != "focus":
+        parser.error("--workload requires focus")
+    if args.command == "focus":
+        from .focus import WORKLOADS
+
+        if args.path is not None:
+            parser.error("focus does not accept a positional path")
+        if args.workload not in WORKLOADS:
+            parser.error(f"focus requires --workload in {', '.join(WORKLOADS)}")
+        if args.scenario is not None or args.all_scenarios or args.declare_cap is not None or args.trials != 1:
+            parser.error("focus uses one workload and replays every prefix")
+        return _run_focus(args.workload, args.target, args.accel)
     if args.command == "target":
         if args.path is None:
             parser.error("target requires a path")

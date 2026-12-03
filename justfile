@@ -110,6 +110,10 @@ docs:
 certify *args:
     {{tt}} certify -- host-budget run -- sh -c 'cd python && uv run --frozen python -m tools.certify run --jobs "$OPS_WORKERS" "$@"' certify {{args}}
 
+# One isolated guest for the ensured-file power-loss check.
+certify-focus *args:
+    {{tt}} certify-focus -- host-budget run -- sh -c 'cd python && uv run --frozen python -m tools.certify focus "$@"' certify-focus "$@"
+
 # Hook timers cover the mandatory hygiene only; the children (check-code and the suites)
 # record their own runs, or the suites' policy skips, under their own targets.
 hook-pre-commit:
