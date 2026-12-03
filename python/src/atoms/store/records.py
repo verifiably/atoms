@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from typing import Any, NoReturn
 
 from atoms.core.assembly import AssemblyHalt, decode_assembly_halt
@@ -508,6 +509,32 @@ def journal_vector(
     )
 
 
+class _SpecFindings(Exception):
+    def __init__(self, spec: TransactionSpec | None, findings: list[str]) -> None:
+        super().__init__(*findings)
+        self.spec = spec
+        self.findings = findings
+
+
+@lru_cache(maxsize=16, typed=True)
+def _validated_spec(spec_json: str) -> TransactionSpec:
+    """Reuse successful validation of the exact stored text across journal writes."""
+    try:
+        spec = from_canonical_json(spec_json)
+    except (SpecValidationError, ValueError) as caught:
+        raise _SpecFindings(None, [_finding(RULE_SPEC_DECODES, f"spec_json does not decode: {caught}")]) from caught
+    findings: list[str] = []
+    if canonical_json(spec) != spec_json:
+        findings.append(_finding(RULE_SPEC_CANONICAL, "spec_json is not canonical"))
+    try:
+        compile_spec(spec)
+    except SpecValidationError as caught:
+        findings.append(_finding(RULE_SPEC_COMPILES, f"spec_json is a spec compile_spec refuses: {caught}"))
+    if findings:
+        raise _SpecFindings(spec, findings)
+    return spec
+
+
 def coherence_findings(connection: Any, txid: str) -> tuple[str, ...]:
     with translated("reading a transaction record for coherence"):
         row = connection.execute(SELECT_RECORD, (txid,)).fetchone()
@@ -534,17 +561,14 @@ def coherence_findings(connection: Any, txid: str) -> tuple[str, ...]:
         _approval_evidence,
         _assembly_halt,
     ) = row
-    try:
-        spec = from_canonical_json(spec_json)
-    except (SpecValidationError, ValueError) as caught:
-        return (_finding(RULE_SPEC_DECODES, f"spec_json does not decode: {caught}"),)
     findings: list[str] = []
-    if canonical_json(spec) != spec_json:
-        findings.append(_finding(RULE_SPEC_CANONICAL, "spec_json is not canonical"))
     try:
-        compile_spec(spec)
-    except SpecValidationError as caught:
-        findings.append(_finding(RULE_SPEC_COMPILES, f"spec_json is a spec compile_spec refuses: {caught}"))
+        spec = _validated_spec(spec_json)
+    except _SpecFindings as caught:
+        findings = caught.findings
+        if caught.spec is None:
+            return tuple(findings)
+        spec = caught.spec
     with translated("reading effect rows for coherence"):
         effect_rows = tuple(connection.execute(SELECT_EFFECTS, (txid,)))
     stored = {

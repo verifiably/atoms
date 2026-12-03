@@ -25,6 +25,7 @@ from atoms.core.recovery.model import (
     RollbackResult,
     TransactionState,
 )
+from atoms.store import records
 from atoms.store.errors import MetadataStoreInvalid
 from atoms.store.records import (
     COHERENCE_RULES,
@@ -752,6 +753,49 @@ def test_cross_row_corruption_refuses_on_load(opened_store, store_binding, rule,
     with pytest.raises(MetadataStoreInvalid) as caught:
         opened_store.read_record("tx1")
     assert rule in str(caught.value)
+
+
+def test_journal_writes_reuse_spec_validation(opened_store, monkeypatch):
+    compile_spec = records.compile_spec
+    compilations = 0
+
+    def count_compilation(spec):
+        nonlocal compilations
+        compilations += 1
+        return compile_spec(spec)
+
+    monkeypatch.setattr(records, "compile_spec", count_compilation)
+    effect_id = "validation-cache"
+    commit_record(opened_store, "tx1", one_effect_spec(effect_id=effect_id))
+    with opened_store.transaction() as txn:
+        txn.set_transaction_state("tx1", TransactionState.APPLYING)
+        txn.set_journal_state("tx1", effect_id, JournalState.STARTED)
+    with opened_store.transaction() as txn:
+        txn.set_journal_state("tx1", effect_id, JournalState.DONE)
+    assert compilations == 1
+    assert opened_store.read_record("tx1").journals == (
+        EffectJournalState(effect_id, JournalState.DONE),
+    )
+
+
+@pytest.mark.parametrize(("rule", "corrupt"), [
+    (RULE_SPEC_DECODES, lambda raw: _plant_spec_json(raw, '{"nope": 1}', ONE_EFFECT_ROW)),
+    (RULE_SPEC_CANONICAL, lambda raw: _plant_spec_json(raw, " " + canonical_json(_only_spec()), ONE_EFFECT_ROW)),
+    (RULE_SPEC_COMPILES, _plant_non_compiling_spec),
+])
+def test_journal_writes_keep_refusing_invalid_spec_text(opened_store, store_binding, rule, corrupt):
+    commit_record(opened_store, "tx1", _only_spec())
+    raw = raw_connect(store_binding)
+    try:
+        corrupt(raw)
+        for _ in range(2):
+            with pytest.raises(ProtocolError, match=rule), opened_store.transaction() as txn:
+                txn.set_registration_digest("tx1", registration_digest("tx1"))
+                txn.set_transaction_state("tx1", TransactionState.APPLYING)
+                txn.set_journal_state("tx1", "only", JournalState.STARTED)
+            assert raw.execute(SELECT_EFFECTS, ("tx1",)).fetchone()[2] == "pending"
+    finally:
+        raw.close()
 
 
 def test_the_cross_row_matrix_covers_every_rule_on_read_side():
