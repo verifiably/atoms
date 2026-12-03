@@ -78,8 +78,11 @@ exactly match the required paths and their full states, including modes.
 engine persists the snapshot only after this comparison passes. Resume uses the
 check in the retained request and any snapshot that already passed it. With
 `resume_fork_root(..., required_prefix=prefix)`, a missing or different retained
-prefix raises `RootOperationMismatch` before resuming. A resume needs the source
-until the destination holds the bytes and evidence needed to complete.
+prefix raises `RootOperationMismatch` before resuming. A caller that passes
+`require_snapshot_surface=True` also requires the retained snapshot-derived
+surface and receives `RootOperationMismatch` for an explicit surface. A resume
+needs the source until the destination holds the bytes and evidence needed to
+complete.
 
 `read_pending_fork_genesis_payload` reads a pending fork's intended genesis bytes
 by operation ID, using the destination claim before stamping and the row

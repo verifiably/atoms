@@ -1615,7 +1615,9 @@ def test_checked_fork_can_derive_its_baseline_from_the_retained_snapshot(coordin
         assert commands.read_chain(*args).tip == head
     else:
         source.rename(source.with_name("unavailable"))
-    assert commands.resume_fork_root(args[0], *dest, args[3], operation_id, required_prefix="data") == operation_id
+    assert commands.resume_fork_root(
+        args[0], *dest, args[3], operation_id, required_prefix="data", require_snapshot_surface=True
+    ) == operation_id
 
     genesis = commands.read_chain(args[0], *dest, args[3]).entries[0][1]
     assert type(genesis) is model.GenesisEntry
@@ -1623,6 +1625,25 @@ def test_checked_fork_can_derive_its_baseline_from_the_retained_snapshot(coordin
     assert set(baseline) == {_CHECK_PATH, "link", "ordinary.bin"}
     assert baseline[_CHECK_PATH] == _CHECK_STATE
     assert baseline["ordinary.bin"] == model.state_to_json(state_of(b"ordinary", 0o660))
+
+
+@pytest.mark.parametrize("seam", [_CLAIM_CUT, _ROW_CUT])
+def test_resume_requiring_the_snapshot_surface_refuses_an_explicit_surface(
+    coordinator_on, monkeypatch, seam
+):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "explicit-surface")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, seam, **_CHECKED)
+    before_phase = _fork_phase(args, dest)
+    with pytest.raises(commands.RootOperationMismatch, match="snapshot-derived surface"):
+        commands.resume_fork_root(
+            args[0], *dest, args[3], operation_id, required_prefix="data", require_snapshot_surface=True
+        )
+    assert _fork_phase(args, dest) == before_phase
+    assert commands.read_lifecycle_state(args[0], *dest, args[3]) is not LifecycleState.WRITABLE
+    assert commands.resume_fork_root(args[0], *dest, args[3], operation_id, required_prefix="data") == operation_id
+    _assert_checked_baseline(args, dest)
 
 
 def test_a_snapshot_derived_baseline_requires_a_checked_fork(coordinator_on, monkeypatch):

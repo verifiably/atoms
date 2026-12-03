@@ -2179,8 +2179,11 @@ def resume_fork_root(
     operation_id: RootOperationId,
     *,
     required_prefix: str | None = None,
+    require_snapshot_surface: bool = False,
 ) -> RootOperationId:
-    """Resume the retained fork and optionally require its snapshot check."""
+    """Resume a retained fork after checking any caller-required properties."""
+    if type(require_snapshot_surface) is not bool:
+        raise ProtocolError("require_snapshot_surface must be an exact bool")
     recorded = _read_pending_fork_request(
         backend, dest_root, dest_metadata_root, storage, operation_id
     )
@@ -2188,6 +2191,8 @@ def resume_fork_root(
         raise RootOperationMismatch(
             f"the retained fork does not require states under {required_prefix!r}"
         )
+    if require_snapshot_surface and recorded["surface_paths"] is not None:
+        raise RootOperationMismatch("the retained fork does not use a snapshot-derived surface")
     plan = _plan_from_fork_request(recorded, storage)
     plan.operation_id = str(operation_id)
     return _resume_copy(backend, plan)
