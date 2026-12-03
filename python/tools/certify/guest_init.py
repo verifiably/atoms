@@ -13,12 +13,17 @@ import struct
 import subprocess
 import sys
 import tempfile
-from dataclasses import asdict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import cast
 
 import pytest
 
+from atoms.coordinator.commands import ensure_files
 from atoms.core.scratch import is_scratch_leaf
+from atoms.fs.backend import Backend
 from atoms.fs.linux import LinuxBackend
 from atoms.fs.platform import BACKEND_REVISION
 from atoms.fs.volume import (
@@ -32,6 +37,7 @@ from atoms.fs.volume import (
     resolve_mount_entry,
 )
 
+from . import focus
 from .images import _mkfs_features, clone
 from .replay import replay_prefix
 
@@ -43,6 +49,7 @@ _LOG_MAGIC = 0x6A736677736872
 _LOG_VERSION = 1
 _LOG_FLUSH_OR_FUA = 0x3
 _LOG_DISCARD = 0x4
+_LOG_MARK = 0x8
 _UNDECLARED_PREFIX_LIMIT = 2000
 
 
@@ -261,8 +268,10 @@ def _device(parameters: dict[str, str], name: str) -> Path:
     return device
 
 
-def _log_entries(log_device: Path) -> tuple[int, ...]:
-    """Return each completion-ordered entry's flags from a dm-log-writes v1 log."""
+def _log_entries(
+    log_device: Path, *, marks: dict[str, int] | None = None
+) -> tuple[int, ...]:
+    """Return log flags, optionally mapping marks to prefixes including them."""
     with log_device.open("rb", buffering=0) as stream:
         header = stream.read(32)
         if len(header) != 32:
@@ -287,6 +296,11 @@ def _log_entries(log_device: Path) -> tuple[int, ...]:
             if not flags and not sectors:
                 raise RuntimeError(f"empty dm-log-writes entry at index {index}")
             flags_seen.append(flags)
+            if marks is not None and flags == _LOG_MARK:
+                label = sector[32 : 32 + data_len].removesuffix(b"\0").decode("ascii")
+                if not label or label in marks:
+                    raise ValueError(f"invalid or repeated dm-log-writes mark {label!r}")
+                marks[label] = index + 1
             position += sector_size
             if sectors and not flags & _LOG_DISCARD:
                 position += sectors * sector_size
@@ -552,6 +566,133 @@ def _recover_subprocess(volume: Path) -> dict[str, object]:
     return document
 
 
+@contextmanager
+def _mounted_mapper(
+    name: str,
+    table: str,
+    volume: Path,
+    mount_options: str,
+    *,
+    major: int | None = None,
+    minor: int | None = None,
+) -> Iterator[tuple[Path, list[str]]]:
+    mapper = _create_mapper(name, table, major=major, minor=minor)
+    try:
+        mount_command = _mount_device(mapper, volume, mount_options)
+        try:
+            yield mapper, mount_command
+        finally:
+            _run([_UMOUNT, os.fspath(volume)])
+    finally:
+        _remove_mapper(name)
+
+
+@dataclass(frozen=True)
+class _RecordedLog:
+    baseline: Path
+    volume: Path
+    sectors: str
+    mount_options: str
+    device_number: int
+    configuration: VolumeConfiguration
+    harness: dict[str, object]
+
+
+def _record_workload(
+    work: Path,
+    data_device: Path,
+    log_device: Path,
+    masks: FeatureMasks,
+    mount_options: str,
+    setup: Callable[[Path], None],
+    workload: Callable[[Path], None],
+) -> _RecordedLog:
+    """Bootstrap, reset the log, and run a workload against the same bound volume."""
+    data_bytes = int(_run(["blockdev", "--getsize64", os.fspath(data_device)]))
+    log_bytes = int(_run(["blockdev", "--getsize64", os.fspath(log_device)]))
+    _zero_device(log_device, log_bytes)
+    mkfs_command = [
+        "mkfs.ext4",
+        "-q",
+        "-F",
+        "-O",
+        _mkfs_features(masks),
+        os.fspath(data_device),
+    ]
+    _run(mkfs_command)
+
+    volume = Path("/run/atoms-certify-volume")
+    volume.mkdir()
+    sectors = _run(["blockdev", "--getsz", os.fspath(data_device)])
+    table = f"0 {sectors} log-writes {data_device} {log_device}"
+    with _mounted_mapper("certify", table, volume, mount_options) as (mapper, _):
+        device = mapper.stat().st_rdev
+        setup(volume)
+
+    _zero_device(log_device, log_bytes)
+    baseline = work / "baseline.img"
+    with data_device.open("rb", buffering=0) as source, baseline.open("wb", buffering=0) as sink:
+        remaining = data_bytes
+        while remaining:
+            block = source.read(min(4 * 1024 * 1024, remaining))
+            if not block:
+                raise RuntimeError("short read while cloning the workload baseline")
+            sink.write(block)
+            remaining -= len(block)
+        sink.flush()
+        os.fsync(sink.fileno())
+
+    with _mounted_mapper(
+        "certify", table, volume, mount_options, major=os.major(device), minor=os.minor(device)
+    ) as (_, mount_command):
+        configuration = _resolve_configuration(volume)
+        if configuration.durability_features != (
+            f"compat={masks.compat:#x}",
+            f"incompat={masks.incompat:#x}",
+            f"ro_compat={masks.ro_compat:#x}",
+        ):
+            raise RuntimeError("mounted workload feature masks do not equal the selected target")
+        workload(volume)
+    return _RecordedLog(
+        baseline, volume, sectors, mount_options, device, configuration,
+        {
+            "mkfs_command": mkfs_command,
+            "mount_command": mount_command,
+            "log_format_version": str(_LOG_VERSION),
+        },
+    )
+
+
+@contextmanager
+def _replayed_volume(
+    trace: _RecordedLog, log_device: Path, prefix: int, clone_names: set[Path]
+) -> Iterator[Path]:
+    target = clone(trace.baseline)
+    try:
+        if target in clone_names:
+            raise RuntimeError("replay clone path was reused")
+        clone_names.add(target)
+        replay_prefix(log_device, target, end_mark=None, end_entry=prefix)
+        loop = Path(_run(["losetup", "--find", "--show", os.fspath(target)]))
+        try:
+            with _mounted_mapper(
+                "certify",
+                f"0 {trace.sectors} linear {loop} 0",
+                trace.volume,
+                trace.mount_options,
+                major=os.major(trace.device_number),
+                minor=os.minor(trace.device_number),
+            ):
+                yield trace.volume
+        finally:
+            try:
+                _run(["blockdev", "--flushbufs", os.fspath(loop)])
+            finally:
+                _run(["losetup", "--detach", os.fspath(loop)])
+    finally:
+        target.unlink(missing_ok=True)
+
+
 def run_scenario(
     work: Path,
     data_device: Path,
@@ -568,104 +709,31 @@ def run_scenario(
     entry = scenario(name)
     if entry.family not in {"commit", "rollback"} or entry.drift is not None:
         raise ValueError(f"scenario is not certifiable: {name}")
-    data_bytes = int(_run(["blockdev", "--getsize64", os.fspath(data_device)]))
-    log_bytes = int(_run(["blockdev", "--getsize64", os.fspath(log_device)]))
-    _zero_device(log_device, log_bytes)
-    mkfs_command = [
-        "mkfs.ext4",
-        "-q",
-        "-F",
-        "-O",
-        _mkfs_features(masks),
-        os.fspath(data_device),
-    ]
-    _run(mkfs_command)
 
-    # /run is private tmpfs in each guest; this makes recorded mount argv identical.
-    volume = Path("/run/atoms-certify-volume")
-    volume.mkdir()
-    sectors = _run(["blockdev", "--getsz", os.fspath(data_device)])
-    mapper_name = "certify"
-    monkeypatch = pytest.MonkeyPatch()
-    mapper_created = False
-    mounted = False
-    try:
-        mapper = _create_mapper(
-            mapper_name,
-            f"0 {sectors} log-writes {data_device} {log_device}",
+    def ingredients(volume: Path):
+        return (
+            LinuxBackend(), str(volume / "project"), str(volume / "metadata"),
+            StorageProfile(profile_id="flush-honoring-disk.v1"),
         )
-        mapper_created = True
-        device_number = mapper.stat().st_rdev
-        major, minor = os.major(device_number), os.minor(device_number)
-        _mount_device(mapper, volume, mount_options)
-        mounted = True
-        project = volume / "project"
-        project.mkdir()
-        metadata = volume / "metadata"
-        storage = StorageProfile(profile_id="flush-honoring-disk.v1")
-        ingredients = (LinuxBackend(), str(project), str(metadata), storage)
-        setup_clean(entry, ingredients, monkeypatch)
-    finally:
-        try:
-            if mounted:
-                _run([_UMOUNT, os.fspath(volume)])
-        finally:
-            if mapper_created:
-                _remove_mapper(mapper_name)
 
-    _zero_device(log_device, log_bytes)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        def setup(volume: Path) -> None:
+            (volume / "project").mkdir()
+            setup_clean(entry, ingredients(volume), monkeypatch)
 
-    baseline = work / "baseline.img"
-    with data_device.open("rb", buffering=0) as source, baseline.open("wb", buffering=0) as sink:
-        remaining = data_bytes
-        while remaining:
-            block = source.read(min(4 * 1024 * 1024, remaining))
-            if not block:
-                raise RuntimeError("short read while cloning the workload baseline")
-            sink.write(block)
-            remaining -= len(block)
-        sink.flush()
-        os.fsync(sink.fileno())
+        def workload(volume: Path) -> None:
+            focus._mark("scenario-start")
+            if entry.family == "commit":
+                outcome = transact(entry, ingredients(volume))
+                if outcome.outcome.name != "COMMITTED":
+                    raise RuntimeError(f"clean scenario returned {outcome.outcome.name}")
+            else:
+                projection = transact_caught(entry, ingredients(volume), monkeypatch)
+                if projection["state"] != "ROLLED_BACK":
+                    raise RuntimeError(f"caught scenario returned {projection['state']}")
+            focus._mark("scenario-end")
 
-    mapper_created = False
-    workload_mounted = False
-    try:
-        mapper = _create_mapper(
-            mapper_name,
-            f"0 {sectors} log-writes {data_device} {log_device}",
-            major=major,
-            minor=minor,
-        )
-        mapper_created = True
-        mount_command = _mount_device(mapper, volume, mount_options)
-        workload_mounted = True
-        configuration = _resolve_configuration(volume)
-        if configuration.durability_features != (
-            f"compat={masks.compat:#x}",
-            f"incompat={masks.incompat:#x}",
-            f"ro_compat={masks.ro_compat:#x}",
-        ):
-            raise RuntimeError("mounted workload feature masks do not equal the selected target")
-        _run(["dmsetup", "message", mapper_name, "0", "mark", "scenario-start"])
-        if entry.family == "commit":
-            outcome = transact(entry, ingredients)
-            if outcome.outcome.name != "COMMITTED":
-                raise RuntimeError(f"clean scenario returned {outcome.outcome.name}")
-        else:
-            projection = transact_caught(entry, ingredients, monkeypatch)
-            if projection["state"] != "ROLLED_BACK":
-                raise RuntimeError(f"caught scenario returned {projection['state']}")
-        _run(["dmsetup", "message", mapper_name, "0", "mark", "scenario-end"])
-    finally:
-        try:
-            monkeypatch.undo()
-        finally:
-            try:
-                if workload_mounted:
-                    _run([_UMOUNT, os.fspath(volume)])
-            finally:
-                if mapper_created:
-                    _remove_mapper(mapper_name)
+        trace = _record_workload(work, data_device, log_device, masks, mount_options, setup, workload)
 
     flags = _log_entries(log_device)
     prefixes = len(flags) + 1
@@ -673,26 +741,8 @@ def run_scenario(
     violations: list[str] = []
     classified = 0
     clone_names: set[Path] = set()
-    for prefix in range(len(flags) + 1):
-        target = clone(baseline)
-        loop: Path | None = None
-        replay_mapper_created = False
-        replay_mounted = False
-        try:
-            if target in clone_names:
-                raise RuntimeError("replay clone path was reused")
-            clone_names.add(target)
-            replay_prefix(log_device, target, end_mark=None, end_entry=prefix)
-            loop = Path(_run(["losetup", "--find", "--show", os.fspath(target)]))
-            replay_mapper = _create_mapper(
-                mapper_name,
-                f"0 {sectors} linear {loop} 0",
-                major=major,
-                minor=minor,
-            )
-            replay_mapper_created = True
-            _mount_device(replay_mapper, volume, mount_options)
-            replay_mounted = True
+    for prefix in range(prefixes):
+        with _replayed_volume(trace, log_device, prefix, clone_names) as volume:
             if _has_same_inode_95(volume):
                 _emit({"bonus": "same-inode-9.5"})
             result = _recover_subprocess(volume)
@@ -713,24 +763,6 @@ def run_scenario(
                     }
                 }
             )
-        finally:
-            try:
-                if replay_mounted:
-                    _run([_UMOUNT, os.fspath(volume)])
-            finally:
-                try:
-                    if replay_mapper_created:
-                        _remove_mapper(mapper_name)
-                finally:
-                    try:
-                        if loop is not None:
-                            _run(["blockdev", "--flushbufs", os.fspath(loop)])
-                    finally:
-                        try:
-                            if loop is not None:
-                                _run(["losetup", "--detach", os.fspath(loop)])
-                        finally:
-                            target.unlink(missing_ok=True)
     if classified == 0:
         violations.append("no replay prefix reached recovery classification")
     return (
@@ -742,13 +774,87 @@ def run_scenario(
             "violation_details": violations,
             "declared_cap": declared_cap,
         },
-        configuration,
-        {
-            "mkfs_command": mkfs_command,
-            "mount_command": mount_command,
-            "log_format_version": str(_LOG_VERSION),
-        },
+        trace.configuration,
+        trace.harness,
     )
+
+
+def _run_focus(
+    work: Path,
+    data_device: Path,
+    log_device: Path,
+    workload: str,
+    masks: FeatureMasks,
+    mount_options: str,
+) -> dict[str, object]:
+    from tests.capture_support import DictPayloads, digest_of, state_of
+    from tests.exerciser import scenario, setup_clean
+
+    if workload not in focus.WORKLOADS:
+        raise ValueError(f"unknown focus workload {workload!r}")
+    raw = LinuxBackend()
+    storage = StorageProfile(profile_id="flush-honoring-disk.v1")
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+
+        def setup(volume: Path) -> None:
+            project = volume / "project"
+            project.mkdir()
+            setup_clean(
+                scenario("minimal-create"),
+                (raw, str(project), str(volume / "metadata"), storage),
+                monkeypatch,
+            )
+
+        def ensure(volume: Path) -> None:
+            project = volume / "project"
+            focus._prepare_fixture(project, workload)
+            focus._mark("workload-begin")
+            marked = focus.MarkingBackend(raw, name="c", mark="item-2-begin")
+            ensure_files(
+                cast(Backend, marked),
+                str(project),
+                str(volume / "metadata"),
+                storage,
+                tuple((path, state_of(data)) for path, data in focus._FILES),
+                DictPayloads({digest_of(data): data for _, data in focus._FILES}),
+            )
+            if not marked.marked:
+                raise RuntimeError("item two was never marked")
+            focus._mark("returned")
+
+        trace = _record_workload(work, data_device, log_device, masks, mount_options, setup, ensure)
+
+    marks: dict[str, int] = {}
+    entries = _log_entries(log_device, marks=marks)
+    item_two, returned = focus._mark_boundaries(marks, len(entries))
+    windows = {"before_item_2": 0, "item_2_to_return": 0, "after_return": 0}
+    violations: list[str] = []
+    names: set[Path] = set()
+    prefixes = len(entries) + 1
+    for prefix in range(prefixes):
+        if prefix >= returned:
+            name, required = "after_return", 2
+        elif prefix >= item_two:
+            name, required = "item_2_to_return", 1
+        else:
+            name, required = "before_item_2", 0
+        with _replayed_volume(trace, log_device, prefix, names) as volume:
+            found = focus._inspect_prefix(volume / "project", required=required)
+        violations.extend(f"prefix {prefix}: {text}" for text in found)
+        windows[name] += 1
+        _emit({"progress": {"workload": workload, "prefix": prefix, "prefixes": prefixes}})
+    return {
+        "workload": workload,
+        "configuration": asdict(trace.configuration),
+        "storage": storage.profile_id,
+        "marks": {key: marks[key] for key in focus._MARKS},
+        "windows": windows,
+        "prefixes": prefixes,
+        "violations": len(violations),
+        "violation_details": violations,
+        **trace.harness,
+    }
 
 
 def main() -> int:
@@ -777,6 +883,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--scenario")
+    parser.add_argument("--focus")
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--compat", type=int)
     parser.add_argument("--incompat", type=int)
@@ -797,22 +904,31 @@ def main() -> int:
             if args.self_test:
                 _emit({"self_test": "ok"})
                 return 0
-            values = (args.scenario, args.compat, args.incompat, args.ro_compat, args.mount_options)
+            values = (args.scenario or args.focus, args.compat, args.incompat, args.ro_compat, args.mount_options)
             if any(value is None for value in values):
                 raise ValueError("scenario, all feature masks, and mount options are required")
             if args.trials != 1:
                 raise ValueError("Task 3 requires exactly one trial")
-            assert args.scenario is not None
             assert args.compat is not None
             assert args.incompat is not None
             assert args.ro_compat is not None
             assert args.mount_options is not None
+            masks = FeatureMasks(args.compat, args.incompat, args.ro_compat)
+            if args.focus is not None:
+                if args.scenario is not None or args.declare_cap is not None:
+                    raise ValueError("focus takes neither scenario nor declared cap")
+                report = _run_focus(
+                    work, data_device, log_device, args.focus, masks, args.mount_options
+                )
+                _emit(report)
+                return int(bool(report["violations"]))
+            assert args.scenario is not None
             report, configuration, harness = run_scenario(
                 work,
                 data_device,
                 log_device,
                 name=args.scenario,
-                masks=FeatureMasks(args.compat, args.incompat, args.ro_compat),
+                masks=masks,
                 mount_options=args.mount_options,
                 declared_cap=args.declare_cap,
             )

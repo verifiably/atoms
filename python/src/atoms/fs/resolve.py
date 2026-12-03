@@ -178,7 +178,7 @@ def _path_max(fd: int) -> int:
 
 
 class PathResolver:
-    """Approval-scoped. Constructed inside approve_for_project and nowhere else.
+    """Scoped to one command's rooted path checks.
 
     Owns no descriptors between calls: every descriptor it opens is released before
     the call returns, so it needs no context manager, spent flag, or release
@@ -315,7 +315,7 @@ class PathResolver:
         hops: list[ResolvedHop] = []
         try:
             for index, component in enumerate(ancestors):
-                self._require_name_fits(component, facts, rel_path)
+                self._require_name_fits(component, facts.constraints, rel_path)
                 try:
                     child = backend.open_child_directory(parent_fd, component)
                 except OSError as caught:
@@ -336,7 +336,7 @@ class PathResolver:
                 facts = self._facts_for(child, rel_path)
                 hops.append(ResolvedHop(component, facts))
 
-            self._require_name_fits(leaf, facts, rel_path)
+            self._require_name_fits(leaf, facts.constraints, rel_path)
             return ResolvedPrefix(
                 root=root_facts,
                 hops=tuple(hops),
@@ -349,13 +349,13 @@ class PathResolver:
                 close_all(backend, (owned,))
 
     def _require_name_fits(
-        self, component: str, facts: DirectoryFacts, rel_path: str
+        self, component: str, constraints: DirectoryConstraints, rel_path: str
     ) -> None:
         width = len(os.fsencode(component))
-        if width > facts.constraints.name_max:
+        if width > constraints.name_max:
             raise ProjectApprovalRefused(
                 f"component {component!r} of {rel_path!r} is {width} bytes, over its "
-                f"parent's NAME_MAX of {facts.constraints.name_max}"
+                f"parent's NAME_MAX of {constraints.name_max}"
             )
 
     def _frontier_from(

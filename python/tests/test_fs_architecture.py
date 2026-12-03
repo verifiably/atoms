@@ -1197,6 +1197,8 @@ def test_chain_commands_keep_the_lease_and_approval_proofs_private():
         "ChainView",
         "DefectKind",
         "DestinationOverride",
+        "EnsureRefusal",
+        "EnsureRefused",
         "Entry",
         "LifecycleState",
         "MalformedChain",
@@ -1209,11 +1211,13 @@ def test_chain_commands_keep_the_lease_and_approval_proofs_private():
         "RootOperationInvalid",
         "RootOperationMismatch",
         "SourceSnapshotMoved",
+        "SourceSnapshotRefused",
         "TransactionOutcome",
         "UnestablishedReason",
         "WellFormedChain",
         "append_intent",
         "capture_states",
+        "ensure_files",
         "fork_root",
         "grant_read_serviceability",
         "inspect_chain",
@@ -1222,6 +1226,7 @@ def test_chain_commands_keep_the_lease_and_approval_proofs_private():
         "read_chain",
         "read_lifecycle_state",
         "read_path_state",
+        "read_pending_fork_genesis_payload",
         "read_pending_fork_operation",
         "read_preimage",
         "register_root",
@@ -1233,9 +1238,11 @@ def test_chain_commands_keep_the_lease_and_approval_proofs_private():
         "register_root",
         "append_intent",
         "run_transaction",
+        "ensure_files",
         "read_chain",
         "read_lifecycle_state",
         "read_path_state",
+        "read_pending_fork_genesis_payload",
         "read_pending_fork_operation",
         "read_preimage",
         "replicate_root",
@@ -1266,14 +1273,14 @@ def test_chain_commands_keep_the_lease_and_approval_proofs_private():
         )
 
     # Clause 1: the creating and reading commands still enter `_recovery_lease`;
-    # the two cooperative mutators enter the lifecycle-gated variant, whose
+    # the cooperative mutators enter the lifecycle-gated variant, whose
     # stack is the same one behind the writability gate.
     for name in ("register_root", "read_chain"):
         assert _enters(public[name], "_recovery_lease"), f"{name} skips _recovery_lease"
         assert not _names(public[name], "resolve"), f"{name} names resolve"
     # The cooperative mutators and both readers use existing-only admission.
     # A vanished carrier must never be recreated during their lease entry.
-    for name in ("append_intent", "run_transaction", "read_path_state", "read_preimage"):
+    for name in ("append_intent", "run_transaction", "ensure_files", "read_path_state", "read_preimage"):
         assert _enters(public[name], "_writable_recovery_lease"), (
             f"{name} skips the writability gate"
         )

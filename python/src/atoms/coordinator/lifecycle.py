@@ -97,6 +97,10 @@ class SourceSnapshotMoved(PreconditionRefused):
     """The held source head differs from the snapshot the operation names."""
 
 
+class SourceSnapshotRefused(PreconditionRefused):
+    """The source snapshot disagrees with the fork's required file states."""
+
+
 class RootOperationMismatch(PreconditionRefused):
     """A destination operation exists, but this retry does not name it exactly."""
 
@@ -830,8 +834,11 @@ def fork_request(
     genesis_payload: bytes,
     surface_paths: tuple[str, ...],
     dest_overrides: tuple[DestinationOverride, ...],
+    *,
+    required_prefix: str | None = None,
+    required_states: tuple[tuple[str, PathStateJSON], ...] = (),
 ) -> dict[str, object]:
-    return {
+    request: dict[str, object] = {
         "domain": OPERATION_DOMAIN,
         "kind": "fork",
         "source_root": source_root,
@@ -851,6 +858,13 @@ def fork_request(
             for override in dest_overrides
         ],
     }
+
+    if required_prefix is not None:
+        request["required_prefix"] = required_prefix
+        request["required_states"] = [
+            [path, [list(fact) for fact in state]] for path, state in required_states
+        ]
+    return request
 
 
 def require_source_head(value: object) -> str:

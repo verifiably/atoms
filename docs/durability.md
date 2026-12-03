@@ -73,6 +73,23 @@ honor cross-process WAL visibility on the target mount. During `bind_project_vol
 
 If the probe fails or observes stale state, `certify_sqlite_wal` raises `CapabilityUnavailable`.
 
+## Ensured files
+
+`ensure_files` flushes each verified file and its parent directory before
+proceeding to the next item. It also flushes the directories up to the project
+root unless it already made the corresponding child entry durable during this
+call. The same rule applies to files and directories found on retry. The
+operation runs on the certified tuple and is outside the transaction
+crash-certification matrix.
+
+The focused QEMU check records two ensured files on a dm-log-writes device
+and inspects every replayed prefix before engine recovery or retry. It checks
+fresh placement, retry after creating unflushed bucket directories, and reuse
+after an unflushed rename into the final path. A listed file is always absent
+or whole. The first file is whole from the start of the second item's work,
+and both are whole from the return mark before unmount. The three workload
+summaries are separate from the certification record.
+
 ## Crash-certification matrix
 
 A `(VolumeConfiguration, StorageProfile)` tuple may be added to `CERTIFIED_ALLOWLIST` only after
@@ -94,7 +111,7 @@ prefix on fresh ext4 images:
 | `caught-rollback` | Multi-effect transaction interrupted by an injected mid-execution failure and rolled back via `_roll_back`. |
 | `caught-rollback-move` | Cross-directory move and replacement transaction rolled back via `_roll_back` and verified back at `initial_surface`. |
 
-For every replayed FLUSH/FUA prefix across all nine scenarios, the harness runs
+For every replayed block-log prefix across all nine scenarios, the harness runs
 `resolve(binding, store)` and verifies that:
 
 - Neither `MetadataStoreInvalid`, `ChainStateInvalid`, nor `TransactionHalted` is raised.

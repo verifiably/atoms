@@ -128,6 +128,21 @@ scenario or an exploratory trial):
 just certify --scenario minimal-replace --accel kvm
 ```
 
+To check `ensure_files` against power loss, run each focused workload:
+
+```sh
+just certify-focus --workload fresh --accel kvm
+just certify-focus --workload retry-after-bucket --accel kvm
+just certify-focus --workload reuse-unflushed --accel kvm
+```
+
+The source checkout must be clean. When its volume differs from the certified
+volume, pass `--target` with a directory on the certified volume. The guest
+still runs the source checkout's code. Each run prints a `FOCUS-JSON` summary
+with counts before item two, from item two until return, and from return onward.
+All three windows must have replayed prefixes. The focus command takes no
+`--record` and leaves the certification matrix unchanged.
+
 Recording a canonical certification artifact is always opt-in via `--record <dir>`, where `<dir>`
 is an existing directory (or one whose parent directory exists) and the run covers `--all`
 scenarios with `--trials 1`:

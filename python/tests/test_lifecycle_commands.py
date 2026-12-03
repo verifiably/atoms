@@ -9,20 +9,27 @@ and migration are the later tiers of this same file.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import os
+import shutil
 import sqlite3
 from pathlib import Path
 
 import pytest
 
+from atoms.chain import model
 from atoms.chain.errors import PendingUnresolved
+from atoms.coordinator import commands
+from atoms.coordinator import lifecycle as lifecycle_protocol
 from atoms.coordinator.commands import (
     LifecycleState,
     append_intent,
     read_lifecycle_state,
 )
 from atoms.core.errors import PreconditionRefused
+from tests.capture_support import state_of
 from tests.test_coordinator_commands import _enable_commands, _register
 
 GENESIS = b"lifecycle genesis payload"
@@ -914,6 +921,11 @@ def test_pending_fork_query_refuses_mismatch_malformed_and_nonfork(
             backend, replica_root, replica_metadata, storage
         )
 
+    with pytest.raises(commands.RootOperationMismatch):
+        commands.read_pending_fork_genesis_payload(
+            backend, replica_root, replica_metadata, storage, commands.RootOperationId("1" * 32)
+        )
+
     # A malformed claim is invalid evidence.
     broken_root, broken_metadata = _copy_targets(ingredients, "pendingbad")
     cut = _cut(monkeypatch, "_stamp_copy_destination")
@@ -1398,3 +1410,280 @@ def test_migration_is_atomic_at_every_catalog_cut(
             read_lifecycle_state(backend, project_root, metadata_root, storage)
             is LifecycleState.WRITABLE
         )
+
+
+_CHECK_PATH = "data/payload.bin"
+_CHECK_STATE = model.state_to_json(state_of(b"payload bytes", 0o640))
+_CHECKED = {
+    "surface_paths": (_CHECK_PATH,),
+    "dest_overrides": (),
+    "required_prefix": "data",
+    "required_states": ((_CHECK_PATH, _CHECK_STATE),),
+}
+_CLAIM_CUT = "_stamp_copy_destination"
+_ROW_CUT = "_complete_root_operation"
+
+
+def _fork_cut_id(args, dest: tuple[str, str], head, monkeypatch, seam, **kwargs):
+    cut = _cut(monkeypatch, seam)
+    with pytest.raises(cut):
+        _fork(args, *dest, head, **kwargs)
+    _uncut(monkeypatch, seam)
+    claim = Path(dest[0]) / ".#~root-claim"
+    if seam == _CLAIM_CUT:
+        assert claim.is_file()
+        assert _fork_phase(args, dest) is None
+    elif seam == _ROW_CUT:
+        assert not claim.exists()
+        assert _fork_phase(args, dest) == "tree-durable"
+    operation_id = commands.read_pending_fork_operation(args[0], *dest, args[3])
+    assert operation_id is not None
+    return operation_id
+
+
+def _fork_phase(args, dest: tuple[str, str]):
+    view = commands._lifecycle_view(args[0], *dest, args[3])
+    return None if view.operation is None else view.operation.phase
+
+
+def _assert_checked_baseline(args, dest: tuple[str, str]):
+    child = commands.read_chain(args[0], *dest, args[3])
+    genesis = child.entries[0][1]
+    assert type(genesis) is model.GenesisEntry
+    assert genesis.baseline == ((_CHECK_PATH, _CHECK_STATE),)
+
+
+@pytest.mark.parametrize("seam", [_CLAIM_CUT, _ROW_CUT])
+def test_a_fork_without_a_required_prefix_keeps_todays_request(coordinator_on, monkeypatch, seam):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "unchecked")
+    request = lifecycle_protocol.fork_request(args[1], args[2], *dest, args[3], head, b"child", (_CHECK_PATH,), ())
+    assert set(request) == {
+        "domain",
+        "kind",
+        "source_root",
+        "source_metadata_root",
+        "dest_root",
+        "dest_metadata_root",
+        "storage_profile",
+        "expected_source_head",
+        "genesis_payload_b64",
+        "surface_paths",
+        "dest_overrides",
+    }
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, seam)
+    assert commands.resume_fork_root(args[0], *dest, args[3], operation_id) == operation_id
+
+
+@pytest.mark.parametrize("change", ["extra", "missing", "mode"])
+def test_fork_refuses_a_snapshot_whose_required_states_differ(coordinator_on, monkeypatch, change):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    source = Path(args[1]) / _CHECK_PATH
+    if change == "extra":
+        source.with_name("extra").write_bytes(b"unexpected")
+    elif change == "missing":
+        source.unlink()
+    else:
+        source.chmod(0o600)
+    dest = _copy_targets(args, "badstate")
+    with pytest.raises(commands.SourceSnapshotRefused):
+        _fork(args, *dest, head, **_CHECKED)
+    assert commands.read_lifecycle_state(args[0], *dest, args[3]) is not LifecycleState.WRITABLE
+    assert _fork_phase(args, dest) == "recorded"
+
+
+@pytest.mark.parametrize("path", [_CHECK_PATH, "other"])
+def test_a_checked_fork_takes_no_destination_override(coordinator_on, monkeypatch, path):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "bad-override")
+    check = dict(_CHECKED, dest_overrides=(commands.DestinationOverride(path, b"payload bytes", 0o600),))
+    with pytest.raises(PreconditionRefused):
+        _fork(args, *dest, head, **check)
+    assert not Path(dest[0]).exists()
+
+
+@pytest.mark.parametrize(
+    ("prefix", "paths"),
+    [
+        ("data/", ()),
+        ("/data", ()),
+        ("data//p", ()),
+        ("", ()),
+        ("data", ("data/z", _CHECK_PATH)),
+        ("data", (_CHECK_PATH, _CHECK_PATH)),
+        ("data", ("outside/record",)),
+        (None, (_CHECK_PATH,)),
+    ],
+)
+def test_a_malformed_required_prefix_refuses_before_the_claim(coordinator_on, monkeypatch, prefix, paths):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "bad-request")
+    check = dict(_CHECKED, required_prefix=prefix, required_states=tuple((path, _CHECK_STATE) for path in paths))
+    with pytest.raises(PreconditionRefused):
+        _fork(args, *dest, head, **check)
+    assert not Path(dest[0]).exists()
+
+
+@pytest.mark.parametrize("seam", [_CLAIM_CUT, _ROW_CUT])
+def test_pending_genesis_payload_is_read_from_the_claim_and_from_the_row(coordinator_on, monkeypatch, seam):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "pending-genesis")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, seam, **_CHECKED)
+    source = Path(args[1])
+    moved = source.with_name("away")
+    source.rename(moved)
+    try:
+        assert (
+            commands.read_pending_fork_genesis_payload(args[0], *dest, args[3], operation_id) == b"opaque child genesis"
+        )
+        other = commands.RootOperationId("1" * 32 if operation_id != "1" * 32 else "2" * 32)
+        with pytest.raises(commands.RootOperationMismatch):
+            commands.read_pending_fork_genesis_payload(args[0], *dest, args[3], other)
+    finally:
+        moved.rename(source)
+    assert commands.resume_fork_root(args[0], *dest, args[3], operation_id) == operation_id
+    with pytest.raises(commands.RootOperationMismatch):
+        commands.read_pending_fork_genesis_payload(args[0], *dest, args[3], operation_id)
+
+
+@pytest.mark.parametrize("paths", [(), ("data/extra", _CHECK_PATH)])
+def test_required_paths_must_be_the_surface_under_the_prefix(coordinator_on, monkeypatch, paths):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "bad-surface")
+    check = dict(_CHECKED, surface_paths=paths)
+    with pytest.raises(PreconditionRefused):
+        _fork(args, *dest, head, **check)
+    assert not Path(dest[0]).exists()
+
+
+def test_a_checked_fork_claims_its_required_files_in_genesis(coordinator_on, monkeypatch):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "checked")
+    _fork(args, *dest, head, **_CHECKED)
+    _assert_checked_baseline(args, dest)
+
+
+def test_fork_cut_before_the_snapshot_checks_on_resume(coordinator_on, monkeypatch):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "snapshot-first-on-resume")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, _CLAIM_CUT, **_CHECKED)
+    (Path(args[1]) / _CHECK_PATH).chmod(0o600)
+    assert commands.read_chain(*args).tip == head
+    with pytest.raises(commands.SourceSnapshotRefused):
+        commands.resume_fork_root(args[0], *dest, args[3], operation_id, required_prefix="data")
+    assert _fork_phase(args, dest) == "recorded"
+    assert commands.read_lifecycle_state(args[0], *dest, args[3]) is not LifecycleState.WRITABLE
+
+
+def test_a_required_file_restored_before_the_first_snapshot_is_claimed_by_the_child(coordinator_on, monkeypatch):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    path = Path(args[1]) / _CHECK_PATH
+    path.unlink()
+    dest = _copy_targets(args, "restored-before-snapshot")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, _CLAIM_CUT, **_CHECKED)
+    path.write_bytes(b"payload bytes")
+    path.chmod(0o640)
+    assert commands.resume_fork_root(args[0], *dest, args[3], operation_id, required_prefix="data") == operation_id
+    _assert_checked_baseline(args, dest)
+
+
+def test_fork_cut_after_the_snapshot_needs_the_source_until_the_bytes_are_copied(coordinator_on, monkeypatch):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "snapshot-then-copy")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, "_copy_tree", **_CHECKED)
+    assert _fork_phase(args, dest) == "source-snapshot-durable"
+    source = Path(args[1])
+    moved = source.with_name("away")
+    source.rename(moved)
+    try:
+        with pytest.raises((OSError, PreconditionRefused)):
+            commands.resume_fork_root(args[0], *dest, args[3], operation_id)
+        assert _fork_phase(args, dest) == "source-snapshot-durable"
+    finally:
+        moved.rename(source)
+
+    take_snapshot = lifecycle_protocol.tree_snapshot
+
+    def no_new_snapshot(backend, root_fd, head, *, exclude_chain=False):
+        if exclude_chain:
+            pytest.fail("a durable source snapshot was taken again")
+        return take_snapshot(backend, root_fd, head)
+
+    monkeypatch.setattr(lifecycle_protocol, "tree_snapshot", no_new_snapshot)
+    assert commands.resume_fork_root(args[0], *dest, args[3], operation_id) == operation_id
+    _assert_checked_baseline(args, dest)
+
+
+def test_fork_cut_before_the_grant_completes_without_the_source(coordinator_on, monkeypatch):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "grant-after-checked-fork")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, _ROW_CUT, **_CHECKED)
+    shutil.rmtree(args[1])
+    shutil.rmtree(args[2])
+    assert commands.resume_fork_root(args[0], *dest, args[3], operation_id, required_prefix="data") == operation_id
+    _assert_checked_baseline(args, dest)
+
+
+@pytest.mark.parametrize("seam", [_CLAIM_CUT, _ROW_CUT])
+def test_resume_demanding_a_prefix_refuses_a_retained_request_without_one(coordinator_on, monkeypatch, seam):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "missing-prefix")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, seam)
+    phase = _fork_phase(args, dest)
+    state = commands.read_lifecycle_state(args[0], *dest, args[3])
+    with pytest.raises(commands.RootOperationMismatch):
+        commands.resume_fork_root(args[0], *dest, args[3], operation_id, required_prefix="data")
+    assert _fork_phase(args, dest) == phase
+    assert commands.read_lifecycle_state(args[0], *dest, args[3]) is state
+
+
+@pytest.mark.parametrize(
+    "state",
+    [(("kind", "file"),), (("kind", "directory"), ("mode", "0755")), (("kind", "absent"),)],
+    ids=["incomplete-file", "directory", "absent"],
+)
+def test_invalid_required_states_leave_fork_destination_unclaimed(coordinator_on, monkeypatch, state):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "invalid-required-state")
+    check = dict(_CHECKED, required_states=((_CHECK_PATH, state),))
+    with pytest.raises(PreconditionRefused):
+        _fork(args, *dest, head, **check)
+    assert not Path(dest[0]).exists()
+
+
+def test_pending_genesis_refuses_disagreeing_claim_and_stamped_request(coordinator_on, monkeypatch):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "claim-and-row")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, "_copy_tree", **_CHECKED)
+    assert _fork_phase(args, dest) == "source-snapshot-durable"
+    claim_file = Path(dest[0]) / ".#~root-claim"
+    assert commands.read_pending_fork_genesis_payload(
+        args[0], *dest, args[3], operation_id
+    ) == b"opaque child genesis"
+    claim = lifecycle_protocol.decode_claim(claim_file.read_bytes())
+    request = json.loads(claim.request_json)
+    request["genesis_payload_b64"] = base64.b64encode(b"different genesis").decode("ascii")
+    claim_file.write_bytes(
+        lifecycle_protocol.encode_claim(
+            claim.operation_id, lifecycle_protocol.OperationRequest.of(request)
+        )
+    )
+    with pytest.raises(commands.RootOperationMismatch):
+        commands.read_pending_fork_genesis_payload(args[0], *dest, args[3], operation_id)
+    with pytest.raises(commands.RootOperationMismatch):
+        commands.resume_fork_root(args[0], *dest, args[3], operation_id)
+    assert _fork_phase(args, dest) == "source-snapshot-durable"

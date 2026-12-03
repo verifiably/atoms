@@ -26,7 +26,7 @@ Lease context managers in `atoms.coordinator.root` establish the invariants requ
 | ---|---|---|---|--- |
 | `_project_lease` | Calls `bind_project_volume` (`probe_backend` + `certify_volume` against `CERTIFIED_ALLOWLIST` and SQLite-WAL probe on `<metadata_root>/probe/certify.db`) and acquires `<metadata_root>/lock`. | Calls `open_store(binding)` to create or reopen `atoms.db` (`SCHEMA_VERSION = 3`) and yields `Lease(binding, store)`. | None directly; wrapped by `_recovery_lease` or used after lifecycle verification. | `inspect_chain` (writable branch) and inner context for `_recovery_lease` / `_creation_lease` |
 | `_recovery_lease` | Enters `_project_lease`. | Opens `atoms.db` under `<metadata_root>/lock`. | Runs `resolve(lease._binding, lease._store)`. | `register_root`, `read_chain` (writable branch), and inner context for `_writable_recovery_lease` |
-| `_writable_recovery_lease` | Inspects lifecycle view first (`read_lifecycle_state`), then enters `_recovery_lease` and re-verifies `_require_writable_bound_store` under the held lock. | Requires `LifecycleState.WRITABLE` with `root_lifecycle` matching `(machine_id, root_path)` and no incomplete `root_operation` or surviving `.#~root-claim`. | Runs `resolve(lease._binding, lease._store)`. | `run_transaction`, `append_intent`, `read_preimage`, `read_path_state` (writable branch), `_copy_source` (writable branch) |
+| `_writable_recovery_lease` | Inspects lifecycle view first (`read_lifecycle_state`), then enters `_recovery_lease` and re-verifies `_require_writable_bound_store` under the held lock. | Requires `LifecycleState.WRITABLE` with `root_lifecycle` matching `(machine_id, root_path)` and no incomplete `root_operation` or surviving `.#~root-claim`. | Runs `resolve(lease._binding, lease._store)`. | `run_transaction`, `append_intent`, `ensure_files`, `read_preimage`, `read_path_state` (writable branch), `_copy_source` (writable branch) |
 | `_claimed_destination_lease` | Verifies `<project_root>/.#~root-claim` matches the expected `operation_id` and `request_hash`, then enters `_recovery_lease`. | Verifies that `root_lifecycle` is still absent (or matches the in-progress `root_operation`). | Runs `resolve(lease._binding, lease._store)` before driving destination copy phases. | `replicate_root`, `fork_root`, `resume_fork_root` |
 | `_creation_lease` | Requires a clean root without `.#~root-claim`, then enters `_recovery_lease`. | Requires `root_lifecycle` and `root_operation` to be absent before inserting cold-admission lifecycle rows. | Runs `resolve(lease._binding, lease._store)`. | `grant_read_serviceability` (metadata-less cold-admission branch) |
 
@@ -38,7 +38,7 @@ returned by `read_lifecycle_state`:
 | `LifecycleState` | Meaning and permitted commands |
 | ---|--- |
 | `WRITABLE` | `root_lifecycle` has `state = "writable"`, no `root_operation` is pending, `<project_root>/.#~root-claim` is absent, and `(machine_id, root_path)` matches the running host and canonical project root. Admits all read, inspection, intent, and transaction commands. |
-| `READ_ONLY_SERVICEABLE` | Replicated or cold-admitted root (`state = "read-only-serviceable"`) with matching `(machine_id, root_path)` and a completed `root_operation` (if any). Admits `read_chain`, `inspect_chain`, `read_path_state`, `replicate_root`, and `fork_root`; refuses `run_transaction`, `append_intent`, and `read_preimage` with `PreconditionRefused`. |
+| `READ_ONLY_SERVICEABLE` | Replicated or cold-admitted root (`state = "read-only-serviceable"`) with matching `(machine_id, root_path)` and a completed `root_operation` (if any). Admits `read_chain`, `inspect_chain`, `read_path_state`, `replicate_root`, and `fork_root`; refuses `run_transaction`, `append_intent`, `ensure_files`, and `read_preimage` with `PreconditionRefused`. |
 | `READ_ONLY_UNSERVICEABLE` | Newly replicated root (`state = "read-only-unserviceable"`) before `grant_read_serviceability` verifies its chain and tree. Refuses read and write commands with `PreconditionRefused`. |
 | `METADATA_LESS` | `<metadata_root>/atoms.db` does not exist and `<project_root>/.#~root-claim` is absent. Supports `inspect_chain_detached` (and `grant_read_serviceability` to cold-admit an existing `.#~chain/`). |
 | `BINDING_MISMATCHED` | `root_lifecycle` disagrees with the host's `/etc/machine-id` or canonical `project_root` path, or an incomplete `root_operation` or `.#~root-claim` is present. Refuses commands with `PreconditionRefused`. |
@@ -58,6 +58,29 @@ Lifecycle commands:
   `resume_fork_root` resumes and completes the fork using the persisted snapshot.
 - **`migrate_root_to_lifecycle_v3`** — upgrades a quiescent `user_version = 2` store to `SCHEMA_VERSION = 3` (`origin = "migration-v2"`, `state =
   "writable"`) after verifying a well-formed `.#~chain/` without staging survivors.
+
+A fork may bind its source snapshot to a required set of states under a
+project-relative prefix. `required_prefix` uses the same canonical relative
+path grammar as the registered surface. `required_states` is sorted by path
+and has no duplicates. Its paths must be exactly the registered surface
+below the prefix, with a complete file or symlink state for each path. A
+checked fork takes no destination overrides. Invalid
+arguments refuse before claiming the destination. A fork without a prefix
+takes no required states and keeps its original request format and identity.
+
+At the first source snapshot, the non-directory entries below the prefix must
+exactly match the required paths and their full states, including modes.
+`SourceSnapshotRefused` leaves the destination without a writable grant. The
+engine persists the snapshot only after this comparison passes. Resume uses the
+check in the retained request and any snapshot that already passed it. With
+`resume_fork_root(..., required_prefix=prefix)`, a missing or different retained
+prefix raises `RootOperationMismatch` before resuming. A resume needs the source
+until the destination holds the bytes and evidence needed to complete.
+
+`read_pending_fork_genesis_payload` reads a pending fork's intended genesis bytes
+by operation ID, using the destination claim before stamping and the row
+afterward. If both exist, their requests must agree. It needs no source access. A missing or different pending operation ID raises
+`RootOperationMismatch`.
 
 ## Transactions
 
@@ -118,6 +141,47 @@ compile_spec(spec)
 
 Standalone `append_intent(backend, project_root, metadata_root, storage, payload) -> str` enters `_writable_recovery_lease`, verifies no pending
 registration exists, appends an `IntentEntry(payload)` after the current chain tip, and returns its 64-hex digest.
+
+## Ensured files
+
+`ensure_files(backend, project_root, metadata_root, storage, items, payloads)` takes
+an ordered tuple of project-relative paths and file states (digest, length and
+creation mode). The payload source opens fresh binary streams by digest. One
+writable recovery lease covers the entire call. The root must be registered and
+writable, with no transaction left unsettled after recovery. Before creating any
+workspace or target, the command rejects malformed paths, reserved components
+and duplicates. File declarations must have a valid digest, byte length, and
+creation mode. The project resolver checks each target for containment,
+mount membership, lookup constraints and path limits.
+
+For each item in order:
+
+- A present file must be regular, have one link, and match the declared digest
+  and length when read in full. Its permission mode is ignored. A mismatch or
+  wrong path kind refuses without replacing the occupant.
+- For an absent file, the command creates missing parent directories, streams
+  the payload into the private `staging/<opid>/` workspace, and verifies its
+  digest and length. It sets the declared mode, flushes the staged file, and
+  transfers it without clobbering. If another file occupies the destination by
+  the time of transfer, the command verifies it as a present file. For a file
+  it publishes, the command checks the live name against the staged inode and
+  checks the file's bytes, length and mode again.
+- The command flushes the verified file and its parent, then flushes the
+  directory entries up to the root. It can skip a directory flush only for an
+  entry it already made durable in this call. Each item is durable before the
+  next is created, including items left visible by an earlier attempt.
+
+Success returns the created paths in input order. Each listed file was verified
+under the lease and its bytes and full path made durable. The command adds no
+chain entry. Recovery on entry may register or settle an earlier transaction.
+
+The operation has no rollback. A refusal leaves the item's target as it was,
+and later items are untouched. An error after publication can leave a whole
+file visible whose durability is unknown. A retry reads and flushes it before
+relying on it. Once acquired, the workspace is removed on return or error.
+A kill or interrupted acquisition can leave a private metadata workspace for
+the next lease to reclaim. Reclamation removes unowned workspaces, removing
+regular staged files and refusing other occupants.
 
 ## Recovery
 

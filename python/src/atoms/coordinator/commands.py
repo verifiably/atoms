@@ -36,12 +36,17 @@ from atoms.chain.model import (
     Entry,
     GenesisEntry,
     IntentEntry,
+    PathStateJSON,
     RegisteredEntry,
+    state_from_json,
     state_to_json,
 )
 from atoms.chain.read import validate_chain as _validate_chain
+from atoms.coordinator import ensure as _ensure
 from atoms.coordinator import lifecycle as _lifecycle
+from atoms.coordinator.admission import new_txid as _new_txid
 from atoms.coordinator.capture import PayloadSource
+from atoms.coordinator.ensure import EnsureRefusal, EnsureRefused
 from atoms.coordinator.execute import _run_under_lease
 from atoms.coordinator.lifecycle import (
     DestinationOverride,
@@ -50,6 +55,7 @@ from atoms.coordinator.lifecycle import (
     RootOperationInvalid,
     RootOperationMismatch,
     SourceSnapshotMoved,
+    SourceSnapshotRefused,
 )
 from atoms.coordinator.recover import (
     _derive_reconciliation,
@@ -75,7 +81,7 @@ from atoms.core.errors import (
     ProtocolError,
     SpecValidationError,
 )
-from atoms.core.fingerprint import ABSENT, FileState, PathState
+from atoms.core.fingerprint import ABSENT, FileState, PathState, SymlinkState
 from atoms.core.identifiers import require_valid_identifier
 from atoms.core.paths import require_rel_path
 from atoms.core.recovery.model import (
@@ -108,6 +114,8 @@ __all__ = (
     "ChainView",
     "DefectKind",
     "DestinationOverride",
+    "EnsureRefusal",
+    "EnsureRefused",
     "Entry",
     "LifecycleState",
     "MalformedChain",
@@ -120,11 +128,13 @@ __all__ = (
     "RootOperationInvalid",
     "RootOperationMismatch",
     "SourceSnapshotMoved",
+    "SourceSnapshotRefused",
     "TransactionOutcome",
     "UnestablishedReason",
     "WellFormedChain",
     "append_intent",
     "capture_states",
+    "ensure_files",
     "fork_root",
     "grant_read_serviceability",
     "inspect_chain",
@@ -133,6 +143,7 @@ __all__ = (
     "read_chain",
     "read_lifecycle_state",
     "read_path_state",
+    "read_pending_fork_genesis_payload",
     "read_pending_fork_operation",
     "read_preimage",
     "register_root",
@@ -716,6 +727,48 @@ def append_intent(
             )
 
 
+def ensure_files(
+    backend: Backend,
+    project_root: str,
+    metadata_root: str,
+    storage: StorageProfile,
+    items: tuple[tuple[str, FileState], ...],
+    payloads: PayloadSource,
+) -> tuple[str, ...]:
+    """Ensure immutable files under one lease and return the paths created."""
+    with _writable_recovery_lease(
+        backend, project_root, metadata_root, storage
+    ) as lease, _registered_root(lease) as (_chain_fd, validated):
+        _require_no_pending(validated.entries)
+
+        listed: set[str] = set()
+        declared: set[str] = set()
+        for path, state in items:
+            require_rel_path("ensure path", path)
+            if type(state) is not FileState:
+                raise SpecValidationError(f"ensure path {path!r} requires an exact FileState")
+            try:
+                state_to_json(state)
+            except ProtocolError as caught:
+                raise SpecValidationError(f"ensure path {path!r}: {caught}") from caught
+            if path in listed:
+                raise SpecValidationError(f"ensure path {path!r} is listed twice")
+            listed.add(path)
+            components = path.split("/")
+            declared.update(
+                "/".join(components[:i]) for i in range(1, len(components) + 1)
+            )
+
+        audited = _cast(AuditedBackend, lease._binding.backend)
+        with lease._store.create_workspace(_new_txid()) as workspace:
+            try:
+                audited.set_declared_paths(frozenset(declared))
+                return _ensure.run(lease, workspace, items, payloads)
+            finally:
+                audited.clear_declared_paths()
+                lease._store.remove_workspace(workspace)
+
+
 def run_transaction(
     backend: Backend,
     project_root: str,
@@ -1224,6 +1277,8 @@ class _CopyPlan:
     surface_paths: tuple[str, ...] | None
     overrides: tuple[DestinationOverride, ...] | None
     operation_id: str | None = None
+    required_prefix: str | None = None
+    required_states: tuple[tuple[str, PathStateJSON], ...] = ()
 
     def request_obj(self) -> dict[str, object]:
         if self.kind == "replicate":
@@ -1249,6 +1304,8 @@ class _CopyPlan:
             self.genesis_payload,
             self.surface_paths,
             self.overrides,
+            required_prefix=self.required_prefix,
+            required_states=self.required_states,
         )
 
     def request(self) -> _lifecycle.OperationRequest:
@@ -1558,6 +1615,18 @@ def _advance_copy(plan: _CopyPlan, source: _CopySource | None, lease) -> None:
             plan.source_head or source.tip,
             exclude_chain=plan.kind == "fork",
         )
+        if plan.required_prefix is not None:
+            prefix = plan.required_prefix + "/"
+            _, entries = _lifecycle.parse_snapshot(snapshot.operation_json)
+            actual = {
+                path: state
+                for path, state in entries.items()
+                if path.startswith(prefix) and state[0] != ("kind", "directory")
+            }
+            if actual != dict(plan.required_states):
+                raise SourceSnapshotRefused(
+                    f"source snapshot under {plan.required_prefix!r} disagrees with required states"
+                )
         _lifecycle._store_source_snapshot(store, snapshot)
         row = store.read_root_operation()
         assert row is not None
@@ -1805,6 +1874,38 @@ def replicate_root(
     return _copy_root(backend, plan)
 
 
+def _validate_fork_check(
+    required_prefix: str | None,
+    required_states: tuple[tuple[str, PathStateJSON], ...],
+    surface_paths: tuple[str, ...],
+    overrides: tuple[DestinationOverride, ...],
+) -> None:
+    if required_prefix is None:
+        if required_states:
+            raise PreconditionRefused("required_states needs a required_prefix")
+        return
+    if type(required_prefix) is not str:
+        raise PreconditionRefused("required_prefix must be an exact str")
+    try:
+        prefix = require_rel_path("required_prefix", required_prefix) + "/"
+    except SpecValidationError as caught:
+        raise PreconditionRefused(str(caught)) from caught
+    if overrides:
+        raise PreconditionRefused("a checked fork cannot have destination overrides")
+    paths = _validate_registered_surface(tuple(path for path, _ in required_states))
+    if paths != tuple(path for path in surface_paths if path.startswith(prefix)):
+        raise PreconditionRefused(
+            "required states must name exactly the registered surface under the required prefix"
+        )
+    for path, facts in required_states:
+        try:
+            state = state_from_json(facts)
+        except ChainStateInvalid as caught:
+            raise PreconditionRefused(f"invalid required state for {path!r}: {caught}") from caught
+        if not isinstance(state, (FileState, SymlinkState)):
+            raise PreconditionRefused(f"required state for {path!r} must be a file or symlink")
+
+
 def fork_root(
     backend: Backend,
     source_root: str,
@@ -1817,12 +1918,15 @@ def fork_root(
     genesis_payload: bytes,
     surface_paths: tuple[str, ...],
     dest_overrides: tuple[DestinationOverride, ...],
+    required_prefix: str | None = None,
+    required_states: tuple[tuple[str, PathStateJSON], ...] = (),
 ) -> RootOperationId:
     if type(genesis_payload) is not bytes:
         raise ProtocolError("genesis_payload must be exact bytes")
     _lifecycle.require_source_head(expected_source_head)
     surface_paths = _validate_registered_surface(surface_paths)
     dest_overrides = _lifecycle.require_overrides(dest_overrides)
+    _validate_fork_check(required_prefix, required_states, surface_paths, dest_overrides)
     plan = _plan_copy(
         backend,
         "fork",
@@ -1835,6 +1939,8 @@ def fork_root(
         genesis_payload=genesis_payload,
         surface_paths=surface_paths,
         dest_overrides=dest_overrides,
+        required_prefix=required_prefix,
+        required_states=required_states,
     )
     return _copy_root(backend, plan)
 
@@ -1852,6 +1958,8 @@ def _plan_copy(
     genesis_payload: bytes | None,
     surface_paths: tuple[str, ...] | None,
     dest_overrides: tuple[DestinationOverride, ...] | None,
+    required_prefix: str | None = None,
+    required_states: tuple[tuple[str, PathStateJSON], ...] = (),
 ) -> _CopyPlan:
     # The source spellings canonicalize without requiring existence: a
     # tree-durable or complete retry never opens the source, and a moved or
@@ -1885,6 +1993,8 @@ def _plan_copy(
         genesis_payload=genesis_payload,
         surface_paths=surface_paths,
         overrides=dest_overrides,
+        required_prefix=required_prefix,
+        required_states=required_states,
     )
 
 
@@ -1894,8 +2004,18 @@ def read_pending_fork_operation(
     dest_metadata_root: str,
     storage: StorageProfile,
 ) -> RootOperationId | None:
-    """The narrow pending seam: a caller resumes before minting new child
-    bytes. No claim or carrier is None; only a fork's own evidence answers."""
+    """Identify a pending fork before a caller mints new child bytes."""
+    evidence = _pending_fork_evidence(backend, dest_root, dest_metadata_root, storage)
+    return None if evidence is None else evidence[0]
+
+
+def _pending_fork_evidence(
+    backend: Backend,
+    dest_root: str,
+    dest_metadata_root: str,
+    storage: StorageProfile,
+) -> tuple[RootOperationId, str] | None:
+    """Resolve one pending identity and its retained request from the same evidence."""
     import json as _json
 
     dest_canonical, dest_exists = _lifecycle.canonical_absent_ok(
@@ -1910,7 +2030,7 @@ def read_pending_fork_operation(
     if claim is not None:
         recorded = _json.loads(claim.request_json)
         if recorded.get("kind") != "fork":
-            raise PreconditionRefused(
+            raise RootOperationMismatch(
                 "the destination retains a non-fork operation"
             )
         if (
@@ -1928,7 +2048,7 @@ def read_pending_fork_operation(
             raise PreconditionRefused(
                 "the destination carries a pre-lifecycle version-2 store"
             )
-        return None if claim is None else RootOperationId(claim.operation_id)
+        return None if claim is None else (RootOperationId(claim.operation_id), claim.request_json)
     if view.state is LifecycleState.BINDING_MISMATCHED:
         raise PreconditionRefused("destination lifecycle binding mismatched")
     if view.schema_version == 2:
@@ -1943,10 +2063,14 @@ def read_pending_fork_operation(
             )
         return None
     if operation.kind != "fork":
-        raise PreconditionRefused(
+        raise RootOperationMismatch(
             "the destination retains a non-fork operation"
         )
-    if claim is not None and claim.operation_id != operation.operation_id:
+    if claim is not None and (
+        claim.operation_id != operation.operation_id
+        or claim.request_json != operation.request_json
+        or claim.request_hash != operation.request_hash
+    ):
         raise RootOperationMismatch(
             "the root claim and the recorded operation disagree"
         )
@@ -1956,7 +2080,7 @@ def read_pending_fork_operation(
                 "a root claim survived the operation it names"
             )
         return None
-    return RootOperationId(operation.operation_id)
+    return RootOperationId(operation.operation_id), operation.request_json
 
 
 def _plan_from_fork_request(
@@ -1972,6 +2096,17 @@ def _plan_from_fork_request(
         )
         for entry in _cast(list[dict[str, object]], recorded["dest_overrides"])
     )
+    required_states = tuple(
+        (path, tuple((key, value) for key, value in state))
+        for path, state in _cast(
+            list[tuple[str, list[tuple[str, str]]]], recorded.get("required_states", [])
+        )
+    )
+    required_prefix = _cast(str | None, recorded.get("required_prefix"))
+    surface_paths = tuple(
+        str(path) for path in _cast(list[object], recorded["surface_paths"])
+    )
+    _validate_fork_check(required_prefix, required_states, surface_paths, overrides)
     return _CopyPlan(
         kind="fork",
         source_root=str(recorded["source_root"]),
@@ -1981,11 +2116,49 @@ def _plan_from_fork_request(
         storage=storage,
         source_head=str(recorded["expected_source_head"]),
         genesis_payload=_base64.b64decode(str(recorded["genesis_payload_b64"])),
-        surface_paths=tuple(
-            str(path) for path in _cast(list[object], recorded["surface_paths"])
-        ),
+        surface_paths=surface_paths,
         overrides=overrides,
+        required_prefix=required_prefix,
+        required_states=required_states,
     )
+
+
+def _read_pending_fork_request(
+    backend: Backend,
+    dest_root: str,
+    dest_metadata_root: str,
+    storage: StorageProfile,
+    operation_id: RootOperationId,
+) -> dict[str, object]:
+    import json as _json
+
+    if type(operation_id) is not str:
+        raise ProtocolError("operation_id must be an exact str")
+    evidence = _pending_fork_evidence(backend, dest_root, dest_metadata_root, storage)
+    if evidence is None or evidence[0] != operation_id:
+        raise RootOperationMismatch("no pending fork operation with this identity")
+    recorded = _json.loads(evidence[1])
+    if recorded.get("storage_profile") != {"profile_id": storage.profile_id}:
+        raise RootOperationMismatch(
+            "the retained operation names a different storage profile"
+        )
+    return recorded
+
+
+def read_pending_fork_genesis_payload(
+    backend: Backend,
+    dest_root: str,
+    dest_metadata_root: str,
+    storage: StorageProfile,
+    operation_id: RootOperationId,
+) -> bytes:
+    """Read a pending fork's intended genesis from its destination evidence."""
+    import base64 as _base64
+
+    recorded = _read_pending_fork_request(
+        backend, dest_root, dest_metadata_root, storage, operation_id
+    )
+    return _base64.b64decode(str(recorded["genesis_payload_b64"]), validate=True)
 
 
 def resume_fork_root(
@@ -1994,31 +2167,16 @@ def resume_fork_root(
     dest_metadata_root: str,
     storage: StorageProfile,
     operation_id: RootOperationId,
+    *,
+    required_prefix: str | None = None,
 ) -> RootOperationId:
-    """Resume the retained fork by identity: the caller supplies no child
-    bytes — the claim before the stamp or the row after it carries them."""
-    import json as _json
-
-    if type(operation_id) is not str:
-        raise ProtocolError("operation_id must be an exact str")
-    pending = read_pending_fork_operation(
-        backend, dest_root, dest_metadata_root, storage
+    """Resume the retained fork and optionally require its snapshot check."""
+    recorded = _read_pending_fork_request(
+        backend, dest_root, dest_metadata_root, storage, operation_id
     )
-    if pending is None or pending != operation_id:
+    if required_prefix is not None and recorded.get("required_prefix") != required_prefix:
         raise RootOperationMismatch(
-            "no pending fork operation with this identity"
-        )
-    claim = _preflight_claim(backend, dest_root)
-    if claim is not None:
-        recorded = _json.loads(claim.request_json)
-    else:
-        view = _lifecycle_view(backend, dest_root, dest_metadata_root, storage)
-        operation = view.operation
-        assert operation is not None
-        recorded = _json.loads(operation.request_json)
-    if recorded.get("storage_profile") != {"profile_id": storage.profile_id}:
-        raise RootOperationMismatch(
-            "the retained operation names a different storage profile"
+            f"the retained fork does not require states under {required_prefix!r}"
         )
     plan = _plan_from_fork_request(recorded, storage)
     plan.operation_id = str(operation_id)
