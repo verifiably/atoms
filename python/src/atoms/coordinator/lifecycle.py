@@ -832,7 +832,7 @@ def fork_request(
     storage: StorageProfile,
     expected_source_head: str,
     genesis_payload: bytes,
-    surface_paths: tuple[str, ...],
+    surface_paths: tuple[str, ...] | None,
     dest_overrides: tuple[DestinationOverride, ...],
     *,
     required_prefix: str | None = None,
@@ -848,7 +848,7 @@ def fork_request(
         "storage_profile": {"profile_id": storage.profile_id},
         "expected_source_head": expected_source_head,
         "genesis_payload_b64": _b64(genesis_payload),
-        "surface_paths": list(surface_paths),
+        "surface_paths": None if surface_paths is None else list(surface_paths),
         "dest_overrides": [
             {
                 "path": override.path,

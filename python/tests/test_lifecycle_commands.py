@@ -1596,6 +1596,44 @@ def test_a_required_file_restored_before_the_first_snapshot_is_claimed_by_the_ch
     _assert_checked_baseline(args, dest)
 
 
+@pytest.mark.parametrize("seam", [_CLAIM_CUT, _ROW_CUT])
+def test_checked_fork_can_derive_its_baseline_from_the_retained_snapshot(coordinator_on, monkeypatch, seam):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    source = Path(args[1])
+    (source / ".cache").mkdir()
+    (source / ".cache" / "index").write_bytes(b"ignored")
+    payload = source / "ordinary.bin"
+    if seam == _ROW_CUT:
+        payload.write_bytes(b"ordinary")
+        payload.chmod(0o660)
+    dest = _copy_targets(args, "snapshot-surface")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, seam, **dict(_CHECKED, surface_paths=None))
+    if seam == _CLAIM_CUT:
+        payload.write_bytes(b"ordinary")
+        payload.chmod(0o660)
+        assert commands.read_chain(*args).tip == head
+    else:
+        source.rename(source.with_name("unavailable"))
+    assert commands.resume_fork_root(args[0], *dest, args[3], operation_id, required_prefix="data") == operation_id
+
+    genesis = commands.read_chain(args[0], *dest, args[3]).entries[0][1]
+    assert type(genesis) is model.GenesisEntry
+    baseline = dict(genesis.baseline)
+    assert set(baseline) == {_CHECK_PATH, "link", "ordinary.bin"}
+    assert baseline[_CHECK_PATH] == _CHECK_STATE
+    assert baseline["ordinary.bin"] == model.state_to_json(state_of(b"ordinary", 0o660))
+
+
+def test_a_snapshot_derived_baseline_requires_a_checked_fork(coordinator_on, monkeypatch):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "unchecked-snapshot-surface")
+    with pytest.raises(PreconditionRefused, match="snapshot-derived surface requires"):
+        _fork(args, *dest, head, surface_paths=None, dest_overrides=())
+    assert not Path(dest[0]).exists()
+
+
 def test_fork_cut_after_the_snapshot_needs_the_source_until_the_bytes_are_copied(coordinator_on, monkeypatch):
     args = coordinator_on()
     head = _seed_source(args, monkeypatch)

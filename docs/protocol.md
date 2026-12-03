@@ -62,9 +62,13 @@ Lifecycle commands:
 A fork may bind its source snapshot to a required set of states under a
 project-relative prefix. `required_prefix` uses the same canonical relative
 path grammar as the registered surface. `required_states` is sorted by path
-and has no duplicates. Its paths must be exactly the registered surface
-below the prefix, with a complete file or symlink state for each path. A
-checked fork takes no destination overrides. Invalid
+and has no duplicates. Each state is a complete file or symlink state below
+the prefix. With explicit `surface_paths`, the required paths must be exactly
+the registered surface below the prefix. A checked fork can instead pass
+`surface_paths=None` to derive its baseline from all non-directory paths
+of the retained source snapshot with no dot-prefixed component. Required paths
+in this form must also have no dot-prefixed component. The request retains its
+choice of surface across interruption. A checked fork takes no destination overrides. Invalid
 arguments refuse before claiming the destination. A fork without a prefix
 takes no required states and keeps its original request format and identity.
 

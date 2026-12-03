@@ -1292,7 +1292,7 @@ class _CopyPlan:
                 self.source_head,
             )
         assert self.genesis_payload is not None
-        assert self.surface_paths is not None and self.overrides is not None
+        assert self.overrides is not None
         assert self.source_head is not None
         return _lifecycle.fork_request(
             self.source_root,
@@ -1507,35 +1507,46 @@ def _read_all_fd(fd: int) -> bytes:
         chunks.append(chunk)
 
 
+def _visible_payload_path(path: str) -> bool:
+    return all(not part.startswith(".") for part in path.split("/"))
+
+
 def _finish_fork_construction(
-    plan: _CopyPlan, dest_backend, dest_root_fd: int
+    plan: _CopyPlan,
+    dest_backend,
+    dest_root_fd: int,
+    source_entries: Mapping[str, PathStateJSON],
 ) -> str:
-    """Overrides, baseline over the destination surface, then the new chain
-    with exactly the supplied genesis. Returns the genesis digest."""
-    assert plan.genesis_payload is not None and plan.surface_paths is not None
+    """Construct genesis from the copied snapshot or the explicit surface."""
+    assert plan.genesis_payload is not None
+    snapshot_baseline = None
+    if plan.surface_paths is None:
+        snapshot_baseline = tuple(
+            (path, state)
+            for path, state in sorted(source_entries.items())
+            if state[0] != ("kind", "directory") and _visible_payload_path(path)
+        )
     chain_fd = _bootstrap_chain(dest_backend, dest_root_fd)
     try:
         validated = _validate_chain(dest_backend, chain_fd)
         if validated.survivors:
-            raise RootOperationInvalid(
-                "the claimed destination chain carries a staging survivor"
-            )
+            raise RootOperationInvalid("the claimed destination chain carries a staging survivor")
         if validated.entries:
             digest, genesis = validated.entries[0]
             if (
                 type(genesis) is not GenesisEntry
                 or genesis.payload != plan.genesis_payload
                 or len(validated.entries) != 1
+                or (snapshot_baseline is not None and genesis.baseline != snapshot_baseline)
             ):
-                raise RootOperationInvalid(
-                    "the claimed destination chain contradicts the retained "
-                    "fork operation"
-                )
+                raise RootOperationInvalid("the claimed destination chain contradicts the retained fork operation")
             return digest
-        _apply_overrides(plan, dest_backend, dest_root_fd)
-        baseline = _capture_baseline(
-            _cast(AuditedBackend, dest_backend), dest_root_fd, plan.surface_paths
-        )
+        if plan.surface_paths is None:
+            assert snapshot_baseline is not None
+            baseline = snapshot_baseline
+        else:
+            _apply_overrides(plan, dest_backend, dest_root_fd)
+            baseline = _capture_baseline(_cast(AuditedBackend, dest_backend), dest_root_fd, plan.surface_paths)
         return _append_entry(
             dest_backend,
             chain_fd,
@@ -1647,7 +1658,7 @@ def _advance_copy(plan: _CopyPlan, source: _CopySource | None, lease) -> None:
             if missing:
                 raise _NeedsSource
             genesis_digest = (
-                _finish_fork_construction(plan, dest_backend, dest_root_fd)
+                _finish_fork_construction(plan, dest_backend, dest_root_fd, entries)
                 if plan.kind == "fork"
                 else None
             )
@@ -1877,10 +1888,12 @@ def replicate_root(
 def _validate_fork_check(
     required_prefix: str | None,
     required_states: tuple[tuple[str, PathStateJSON], ...],
-    surface_paths: tuple[str, ...],
+    surface_paths: tuple[str, ...] | None,
     overrides: tuple[DestinationOverride, ...],
 ) -> None:
     if required_prefix is None:
+        if surface_paths is None:
+            raise PreconditionRefused("a snapshot-derived surface requires a required_prefix")
         if required_states:
             raise PreconditionRefused("required_states needs a required_prefix")
         return
@@ -1893,10 +1906,11 @@ def _validate_fork_check(
     if overrides:
         raise PreconditionRefused("a checked fork cannot have destination overrides")
     paths = _validate_registered_surface(tuple(path for path, _ in required_states))
-    if paths != tuple(path for path in surface_paths if path.startswith(prefix)):
-        raise PreconditionRefused(
-            "required states must name exactly the registered surface under the required prefix"
-        )
+    if surface_paths is None:
+        if any(not path.startswith(prefix) or not _visible_payload_path(path) for path in paths):
+            raise PreconditionRefused("required states must name visible paths under the required prefix")
+    elif paths != tuple(path for path in surface_paths if path.startswith(prefix)):
+        raise PreconditionRefused("required states must name exactly the registered surface under the required prefix")
     for path, facts in required_states:
         try:
             state = state_from_json(facts)
@@ -1916,7 +1930,7 @@ def fork_root(
     *,
     expected_source_head: str,
     genesis_payload: bytes,
-    surface_paths: tuple[str, ...],
+    surface_paths: tuple[str, ...] | None,
     dest_overrides: tuple[DestinationOverride, ...],
     required_prefix: str | None = None,
     required_states: tuple[tuple[str, PathStateJSON], ...] = (),
@@ -1924,7 +1938,8 @@ def fork_root(
     if type(genesis_payload) is not bytes:
         raise ProtocolError("genesis_payload must be exact bytes")
     _lifecycle.require_source_head(expected_source_head)
-    surface_paths = _validate_registered_surface(surface_paths)
+    if surface_paths is not None:
+        surface_paths = _validate_registered_surface(surface_paths)
     dest_overrides = _lifecycle.require_overrides(dest_overrides)
     _validate_fork_check(required_prefix, required_states, surface_paths, dest_overrides)
     plan = _plan_copy(
@@ -2083,9 +2098,7 @@ def _pending_fork_evidence(
     return RootOperationId(operation.operation_id), operation.request_json
 
 
-def _plan_from_fork_request(
-    recorded: dict[str, object], storage: StorageProfile
-) -> _CopyPlan:
+def _plan_from_fork_request(recorded: dict[str, object], storage: StorageProfile) -> _CopyPlan:
     import base64 as _base64
 
     overrides = tuple(
@@ -2098,14 +2111,11 @@ def _plan_from_fork_request(
     )
     required_states = tuple(
         (path, tuple((key, value) for key, value in state))
-        for path, state in _cast(
-            list[tuple[str, list[tuple[str, str]]]], recorded.get("required_states", [])
-        )
+        for path, state in _cast(list[tuple[str, list[tuple[str, str]]]], recorded.get("required_states", []))
     )
     required_prefix = _cast(str | None, recorded.get("required_prefix"))
-    surface_paths = tuple(
-        str(path) for path in _cast(list[object], recorded["surface_paths"])
-    )
+    raw_surface = recorded["surface_paths"]
+    surface_paths = None if raw_surface is None else tuple(str(path) for path in _cast(list[object], raw_surface))
     _validate_fork_check(required_prefix, required_states, surface_paths, overrides)
     return _CopyPlan(
         kind="fork",
