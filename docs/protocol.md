@@ -59,6 +59,28 @@ Lifecycle commands:
 - **`migrate_root_to_lifecycle_v3`** — upgrades a quiescent `user_version = 2` store to `SCHEMA_VERSION = 3` (`origin = "migration-v2"`, `state =
   "writable"`) after verifying a well-formed `.#~chain/` without staging survivors.
 
+A fork may bind its source snapshot to a required set of states under a
+project-relative prefix. `required_prefix` uses the same canonical relative
+path grammar as the registered surface. `required_states` is sorted by path
+and has no duplicates. Its paths must be exactly the registered surface
+below the prefix. A checked fork takes no destination overrides. Invalid
+arguments refuse before claiming the destination. A fork without a prefix
+takes no required states and keeps its original request format and identity.
+
+At the first source snapshot, the non-directory entries below the prefix must
+exactly match the required paths and their full states, including modes.
+`SourceSnapshotRefused` leaves the destination without a writable grant. The
+engine persists the snapshot only after this comparison passes. Resume uses the
+check in the retained request and any snapshot that already passed it. With
+`resume_fork_root(..., required_prefix=prefix)`, a missing or different retained
+prefix raises `RootOperationMismatch` before resuming. A resume needs the source
+until the destination holds the bytes and evidence needed to complete.
+
+`read_pending_fork_genesis_payload` reads a pending fork's intended genesis bytes
+by operation ID, using only the destination claim or operation row. It needs no
+source access. A missing or different pending operation ID raises
+`RootOperationMismatch`.
+
 ## Transactions
 
 `run_transaction(backend, project_root, metadata_root, storage, spec, payloads) -> TransactionOutcome` executes a ten-stage protocol:
