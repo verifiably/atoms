@@ -40,8 +40,11 @@ from atoms.chain.model import (
     state_to_json,
 )
 from atoms.chain.read import validate_chain as _validate_chain
+from atoms.coordinator import ensure as _ensure
 from atoms.coordinator import lifecycle as _lifecycle
+from atoms.coordinator.admission import new_txid as _new_txid
 from atoms.coordinator.capture import PayloadSource
+from atoms.coordinator.ensure import EnsureRefusal, EnsureRefused
 from atoms.coordinator.execute import _run_under_lease
 from atoms.coordinator.lifecycle import (
     DestinationOverride,
@@ -108,6 +111,8 @@ __all__ = (
     "ChainView",
     "DefectKind",
     "DestinationOverride",
+    "EnsureRefusal",
+    "EnsureRefused",
     "Entry",
     "LifecycleState",
     "MalformedChain",
@@ -125,6 +130,7 @@ __all__ = (
     "WellFormedChain",
     "append_intent",
     "capture_states",
+    "ensure_files",
     "fork_root",
     "grant_read_serviceability",
     "inspect_chain",
@@ -714,6 +720,42 @@ def append_intent(
             return _append_entry(
                 chain_backend, chain_fd, validated, IntentEntry(payload)
             )
+
+
+def ensure_files(
+    backend: Backend,
+    project_root: str,
+    metadata_root: str,
+    storage: StorageProfile,
+    items: tuple[tuple[str, FileState], ...],
+    payloads: PayloadSource,
+) -> tuple[str, ...]:
+    """Ensure immutable files under one lease and return the paths created."""
+    with _writable_recovery_lease(
+        backend, project_root, metadata_root, storage
+    ) as lease, _registered_root(lease) as (_chain_fd, validated):
+        _require_no_pending(validated.entries)
+
+        listed: set[str] = set()
+        declared: set[str] = set()
+        for path, _ in items:
+            require_rel_path("ensure path", path)
+            if path in listed:
+                raise SpecValidationError(f"ensure path {path!r} is listed twice")
+            listed.add(path)
+            components = path.split("/")
+            declared.update(
+                "/".join(components[:i]) for i in range(1, len(components) + 1)
+            )
+
+        audited = _cast(AuditedBackend, lease._binding.backend)
+        with lease._store.create_workspace(_new_txid()) as workspace:
+            try:
+                audited.set_declared_paths(frozenset(declared))
+                return _ensure.run(lease, workspace, items, payloads)
+            finally:
+                audited.clear_declared_paths()
+                lease._store.remove_workspace(workspace)
 
 
 def run_transaction(

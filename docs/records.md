@@ -8,14 +8,15 @@ A managed project separates consumer-visible project files from coordinator reco
 across two filesystem directory trees on the same certified volume:
 
 - **`project_root`** — the working directory tree whose files, directories, and symlinks are
-  mutated by transactions, together with the durable `.#~chain/` history directory, temporary
+  mutated by transactions and files placed by `ensure_files`, together with the durable `.#~chain/` history directory, temporary
   pre-grant `.#~root-claim` bookkeeping at its root during root creation, and temporary per-effect
-  scratch leaves inside target parent directories.
+  scratch leaves inside target parent directories. Ensured files have no chain entry.
 - **`metadata_root`** — the coordinator's private administrative directory, holding the SQLite
   WAL metadata store (`atoms.db`, `atoms.db-wal`, `atoms.db-shm`), the advisory project lock
   file (`lock`), the volume/WAL certification probe directory (`probe/certify.db`),
   content-addressed preimage blobs (`blobs/sha256/<64-hex>`), pre-commit blob staging
-  (`staging/<txid>/`), and temporary execution work directories (`work/<txid>/`).
+  (`staging/<txid>/`), ensured-file staging (`staging/<opid>/`), and temporary
+  execution work directories (`work/<txid>/`).
 
 Every name starting with `SCRATCH_SIGIL = ".#~"` (`atoms.core.scratch`) is reserved at every
 directory depth inside `project_root`. Consumer specifications, path queries, and preimage

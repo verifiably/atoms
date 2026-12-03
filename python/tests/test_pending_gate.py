@@ -12,6 +12,7 @@ from atoms.chain.model import RegisteredEntry, SettledEntry, decode_entry
 from atoms.coordinator.commands import (
     append_intent,
     capture_states,
+    ensure_files,
     inspect_chain,
     inspect_chain_detached,
     read_chain,
@@ -21,7 +22,7 @@ from atoms.coordinator.commands import (
 from atoms.core.fingerprint import DirectoryState
 from atoms.core.scratch import CHAIN_LEAF
 from atoms.fs.linux import LinuxBackend
-from tests.capture_support import DictPayloads, digest_of
+from tests.capture_support import DictPayloads, digest_of, state_of
 from tests.coordinator_support import AFTER, create_file_spec
 from tests.test_coordinator_commands import (
     _durable_entries,
@@ -67,7 +68,7 @@ def _run(ingredients):
     )
 
 
-def test_the_three_mutators_refuse_an_unsettled_chain(coordinator_on, monkeypatch) -> None:
+def test_the_mutators_refuse_an_unsettled_chain(coordinator_on, monkeypatch) -> None:
     ingredients = coordinator_on()
     _enable_commands(ingredients, monkeypatch)
     backend, project_root, metadata_root, storage = ingredients
@@ -78,7 +79,7 @@ def test_the_three_mutators_refuse_an_unsettled_chain(coordinator_on, monkeypatc
 
     # A completed register retry answers from its retained operation record
     # without touching the chain, so the pending gate
-    # holds for exactly the two chain mutators.
+    # holds for the mutators that enter through the registered root.
     genesis = _durable_genesis_digest(project_root)
     assert (
         register_root(backend, project_root, metadata_root, storage, b"root", ())
@@ -88,6 +89,12 @@ def test_the_three_mutators_refuse_an_unsettled_chain(coordinator_on, monkeypatc
         append_intent(backend, project_root, metadata_root, storage, b"an intent")
     with pytest.raises(PendingUnresolved):
         _run(ingredients)
+    with pytest.raises(PendingUnresolved):
+        ensure_files(
+            backend, project_root, metadata_root, storage, (("ensured", state_of(AFTER)),),
+            DictPayloads({digest_of(AFTER): AFTER}),
+        )
+    assert not (Path(project_root) / "ensured").exists()
 
     view = read_chain(backend, project_root, metadata_root, storage)
     inspected = inspect_chain(backend, project_root, metadata_root, storage)
@@ -101,7 +108,7 @@ def test_the_three_mutators_refuse_an_unsettled_chain(coordinator_on, monkeypatc
     assert type(captured[0][1]) is DirectoryState
 
 
-def test_a_settled_chain_refuses_none_of_the_seven(coordinator_on, monkeypatch) -> None:
+def test_a_settled_chain_admits_the_commands(coordinator_on, monkeypatch) -> None:
     ingredients = coordinator_on()
     _enable_commands(ingredients, monkeypatch)
     backend, project_root, metadata_root, storage = ingredients
@@ -114,6 +121,10 @@ def test_a_settled_chain_refuses_none_of_the_seven(coordinator_on, monkeypatch) 
         == genesis
     )
     assert append_intent(backend, project_root, metadata_root, storage, b"an intent")
+    assert ensure_files(
+        backend, project_root, metadata_root, storage, (("ensured", state_of(AFTER)),),
+        DictPayloads({digest_of(AFTER): AFTER}),
+    ) == ("ensured",)
     assert read_chain(backend, project_root, metadata_root, storage).tip
     inspected = inspect_chain(backend, project_root, metadata_root, storage)
     assert type(inspected) is WellFormedChain and inspected.pending == ()

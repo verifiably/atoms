@@ -73,6 +73,15 @@ honor cross-process WAL visibility on the target mount. During `bind_project_vol
 
 If the probe fails or observes stale state, `certify_sqlite_wal` raises `CapabilityUnavailable`.
 
+## Ensured files
+
+`ensure_files` flushes each verified file and its parent directory before
+proceeding to the next item. It also flushes the directories up to the project
+root unless it already made the corresponding child entry durable during this
+call. The same rule applies to files and directories found on retry. The
+operation runs on the certified tuple and is outside the transaction
+crash-certification matrix.
+
 ## Crash-certification matrix
 
 A `(VolumeConfiguration, StorageProfile)` tuple may be added to `CERTIFIED_ALLOWLIST` only after
