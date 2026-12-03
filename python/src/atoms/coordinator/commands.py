@@ -38,6 +38,7 @@ from atoms.chain.model import (
     IntentEntry,
     PathStateJSON,
     RegisteredEntry,
+    state_from_json,
     state_to_json,
 )
 from atoms.chain.read import validate_chain as _validate_chain
@@ -80,7 +81,7 @@ from atoms.core.errors import (
     ProtocolError,
     SpecValidationError,
 )
-from atoms.core.fingerprint import ABSENT, FileState, PathState
+from atoms.core.fingerprint import ABSENT, FileState, PathState, SymlinkState
 from atoms.core.identifiers import require_valid_identifier
 from atoms.core.paths import require_rel_path
 from atoms.core.recovery.model import (
@@ -742,8 +743,14 @@ def ensure_files(
 
         listed: set[str] = set()
         declared: set[str] = set()
-        for path, _ in items:
+        for path, state in items:
             require_rel_path("ensure path", path)
+            if type(state) is not FileState:
+                raise SpecValidationError(f"ensure path {path!r} requires an exact FileState")
+            try:
+                state_to_json(state)
+            except ProtocolError as caught:
+                raise SpecValidationError(f"ensure path {path!r}: {caught}") from caught
             if path in listed:
                 raise SpecValidationError(f"ensure path {path!r} is listed twice")
             listed.add(path)
@@ -1890,6 +1897,13 @@ def _validate_fork_check(
         raise PreconditionRefused(
             "required states must name exactly the registered surface under the required prefix"
         )
+    for path, facts in required_states:
+        try:
+            state = state_from_json(facts)
+        except ChainStateInvalid as caught:
+            raise PreconditionRefused(f"invalid required state for {path!r}: {caught}") from caught
+        if not isinstance(state, (FileState, SymlinkState)):
+            raise PreconditionRefused(f"required state for {path!r} must be a file or symlink")
 
 
 def fork_root(
@@ -1990,8 +2004,18 @@ def read_pending_fork_operation(
     dest_metadata_root: str,
     storage: StorageProfile,
 ) -> RootOperationId | None:
-    """The narrow pending seam: a caller resumes before minting new child
-    bytes. No claim or carrier is None; only a fork's own evidence answers."""
+    """Identify a pending fork before a caller mints new child bytes."""
+    evidence = _pending_fork_evidence(backend, dest_root, dest_metadata_root, storage)
+    return None if evidence is None else evidence[0]
+
+
+def _pending_fork_evidence(
+    backend: Backend,
+    dest_root: str,
+    dest_metadata_root: str,
+    storage: StorageProfile,
+) -> tuple[RootOperationId, str] | None:
+    """Resolve one pending identity and its retained request from the same evidence."""
     import json as _json
 
     dest_canonical, dest_exists = _lifecycle.canonical_absent_ok(
@@ -2024,7 +2048,7 @@ def read_pending_fork_operation(
             raise PreconditionRefused(
                 "the destination carries a pre-lifecycle version-2 store"
             )
-        return None if claim is None else RootOperationId(claim.operation_id)
+        return None if claim is None else (RootOperationId(claim.operation_id), claim.request_json)
     if view.state is LifecycleState.BINDING_MISMATCHED:
         raise PreconditionRefused("destination lifecycle binding mismatched")
     if view.schema_version == 2:
@@ -2042,7 +2066,11 @@ def read_pending_fork_operation(
         raise RootOperationMismatch(
             "the destination retains a non-fork operation"
         )
-    if claim is not None and claim.operation_id != operation.operation_id:
+    if claim is not None and (
+        claim.operation_id != operation.operation_id
+        or claim.request_json != operation.request_json
+        or claim.request_hash != operation.request_hash
+    ):
         raise RootOperationMismatch(
             "the root claim and the recorded operation disagree"
         )
@@ -2052,7 +2080,7 @@ def read_pending_fork_operation(
                 "a root claim survived the operation it names"
             )
         return None
-    return RootOperationId(operation.operation_id)
+    return RootOperationId(operation.operation_id), operation.request_json
 
 
 def _plan_from_fork_request(
@@ -2106,28 +2134,10 @@ def _read_pending_fork_request(
 
     if type(operation_id) is not str:
         raise ProtocolError("operation_id must be an exact str")
-    pending = read_pending_fork_operation(
-        backend, dest_root, dest_metadata_root, storage
-    )
-    if pending is None or pending != operation_id:
-        raise RootOperationMismatch(
-            "no pending fork operation with this identity"
-        )
-    claim = _preflight_claim(backend, dest_root)
-    if claim is not None:
-        if claim.operation_id != operation_id:
-            raise RootOperationMismatch("the pending fork claim changed")
-        recorded = _json.loads(claim.request_json)
-    else:
-        view = _lifecycle_view(backend, dest_root, dest_metadata_root, storage)
-        operation = view.operation
-        if (
-            operation is None
-            or operation.operation_id != operation_id
-            or operation.phase == "complete"
-        ):
-            raise RootOperationMismatch("the pending fork operation changed")
-        recorded = _json.loads(operation.request_json)
+    evidence = _pending_fork_evidence(backend, dest_root, dest_metadata_root, storage)
+    if evidence is None or evidence[0] != operation_id:
+        raise RootOperationMismatch("no pending fork operation with this identity")
+    recorded = _json.loads(evidence[1])
     if recorded.get("storage_profile") != {"profile_id": storage.profile_id}:
         raise RootOperationMismatch(
             "the retained operation names a different storage profile"

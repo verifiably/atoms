@@ -63,7 +63,8 @@ A fork may bind its source snapshot to a required set of states under a
 project-relative prefix. `required_prefix` uses the same canonical relative
 path grammar as the registered surface. `required_states` is sorted by path
 and has no duplicates. Its paths must be exactly the registered surface
-below the prefix. A checked fork takes no destination overrides. Invalid
+below the prefix, with a complete file or symlink state for each path. A
+checked fork takes no destination overrides. Invalid
 arguments refuse before claiming the destination. A fork without a prefix
 takes no required states and keeps its original request format and identity.
 
@@ -77,8 +78,8 @@ prefix raises `RootOperationMismatch` before resuming. A resume needs the source
 until the destination holds the bytes and evidence needed to complete.
 
 `read_pending_fork_genesis_payload` reads a pending fork's intended genesis bytes
-by operation ID, using only the destination claim or operation row. It needs no
-source access. A missing or different pending operation ID raises
+by operation ID, using the destination claim before stamping and the row
+afterward. If both exist, their requests must agree. It needs no source access. A missing or different pending operation ID raises
 `RootOperationMismatch`.
 
 ## Transactions
@@ -149,7 +150,8 @@ creation mode). The payload source opens fresh binary streams by digest. One
 writable recovery lease covers the entire call. The root must be registered and
 writable, with no transaction left unsettled after recovery. Before creating any
 workspace or target, the command rejects malformed paths, reserved components
-and duplicates. The project resolver checks each target for containment,
+and duplicates. File declarations must have a valid digest, byte length, and
+creation mode. The project resolver checks each target for containment,
 mount membership, lookup constraints and path limits.
 
 For each item in order:
@@ -176,9 +178,10 @@ chain entry. Recovery on entry may register or settle an earlier transaction.
 The operation has no rollback. A refusal leaves the item's target as it was,
 and later items are untouched. An error after publication can leave a whole
 file visible whose durability is unknown. A retry reads and flushes it before
-relying on it. The call removes its workspace on return or error. Workspaces
-left by a kill live under the private metadata root and are reclaimed by the
-next lease. Reclamation removes regular staged files and refuses other occupants.
+relying on it. Once acquired, the workspace is removed on return or error.
+A kill or interrupted acquisition can leave a private metadata workspace for
+the next lease to reclaim. Reclamation removes unowned workspaces, removing
+regular staged files and refusing other occupants.
 
 ## Recovery
 

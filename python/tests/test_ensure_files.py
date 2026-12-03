@@ -306,3 +306,25 @@ def test_one_lease_per_call(coordinator_on, monkeypatch):
     monkeypatch.setattr(commands, "_writable_recovery_lease", counted)
     assert _ensure(args, (ONE, FIRST), (TWO, SECOND)) == (ONE, TWO)
     assert entries == 1
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_invalid_creation_mode_refuses_before_opening_or_creating_target(
+    coordinator_on, monkeypatch, present
+):
+    args = _root(coordinator_on, monkeypatch)
+    target = Path(args[1]) / ONE
+    if present:
+        _ensure(args, (ONE, FIRST))
+    backend, project, metadata, storage = args
+    with pytest.raises(SpecValidationError):
+        commands.ensure_files(
+            backend, project, metadata, storage,
+            ((ONE, state_of(FIRST, 0o100644)),),
+            DictPayloads({digest_of(FIRST): FIRST}),
+        )
+    if present:
+        assert target.read_bytes() == FIRST
+    else:
+        assert not target.exists()
+    _no_workspace(metadata)

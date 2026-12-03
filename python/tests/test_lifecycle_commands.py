@@ -9,7 +9,9 @@ and migration are the later tiers of this same file.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -1645,3 +1647,43 @@ def test_resume_demanding_a_prefix_refuses_a_retained_request_without_one(coordi
         commands.resume_fork_root(args[0], *dest, args[3], operation_id, required_prefix="data")
     assert _fork_phase(args, dest) == phase
     assert commands.read_lifecycle_state(args[0], *dest, args[3]) is state
+
+
+@pytest.mark.parametrize(
+    "state",
+    [(("kind", "file"),), (("kind", "directory"), ("mode", "0755")), (("kind", "absent"),)],
+    ids=["incomplete-file", "directory", "absent"],
+)
+def test_invalid_required_states_leave_fork_destination_unclaimed(coordinator_on, monkeypatch, state):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "invalid-required-state")
+    check = dict(_CHECKED, required_states=((_CHECK_PATH, state),))
+    with pytest.raises(PreconditionRefused):
+        _fork(args, *dest, head, **check)
+    assert not Path(dest[0]).exists()
+
+
+def test_pending_genesis_refuses_disagreeing_claim_and_stamped_request(coordinator_on, monkeypatch):
+    args = coordinator_on()
+    head = _seed_source(args, monkeypatch)
+    dest = _copy_targets(args, "claim-and-row")
+    operation_id = _fork_cut_id(args, dest, head, monkeypatch, "_copy_tree", **_CHECKED)
+    assert _fork_phase(args, dest) == "source-snapshot-durable"
+    claim_file = Path(dest[0]) / ".#~root-claim"
+    assert commands.read_pending_fork_genesis_payload(
+        args[0], *dest, args[3], operation_id
+    ) == b"opaque child genesis"
+    claim = lifecycle_protocol.decode_claim(claim_file.read_bytes())
+    request = json.loads(claim.request_json)
+    request["genesis_payload_b64"] = base64.b64encode(b"different genesis").decode("ascii")
+    claim_file.write_bytes(
+        lifecycle_protocol.encode_claim(
+            claim.operation_id, lifecycle_protocol.OperationRequest.of(request)
+        )
+    )
+    with pytest.raises(commands.RootOperationMismatch):
+        commands.read_pending_fork_genesis_payload(args[0], *dest, args[3], operation_id)
+    with pytest.raises(commands.RootOperationMismatch):
+        commands.resume_fork_root(args[0], *dest, args[3], operation_id)
+    assert _fork_phase(args, dest) == "source-snapshot-durable"
