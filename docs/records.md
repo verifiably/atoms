@@ -158,6 +158,10 @@ duplicate JSON keys, unknown fields, or sibling branches (`DefectKind.SIBLING_BR
 | `SettledEntry` (`"settled"`) | `class` (`"settled"`), `txid` (32-hex), `registration` (64-hex digest of the matching `RegisteredEntry`), `outcome` (`"committed"` or `"rolled-back"`), `previous` (64-hex digest of the current chain tip) | Settles an earlier `RegisteredEntry` with the same `txid`; at most one `SettledEntry` may settle a given `registration` or `txid`. |
 | `IntentEntry` (`"intent"`) | `class` (`"intent"`), `payload` (base64 string of raw `bytes`), `previous` (64-hex digest of the current chain tip) | Records an out-of-band caller intent without mutating project files; may be fulfilled by at most one committed `RegisteredEntry`. |
 
+The decoder memoizes successful decodes of exact envelopes up to 64 KiB in a per-process
+cache of 1,024 entries. Decoded entries are immutable. Each scan still reads the files,
+checks their digest names, and validates the chain's structure and entry relationships.
+
 In `WellFormedChain` (`atoms.chain.inspect`), `pending` is a `tuple[tuple[str, str], ...]` of
 `(txid, registration_digest)` pairs for every `RegisteredEntry` with no matching `SettledEntry`.
 A new transaction, standalone intent, or `capture_states` call on a registered root refuses to

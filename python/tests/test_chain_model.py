@@ -114,7 +114,31 @@ def test_entries_round_trip_in_the_exact_canonical_wire_shape(
     encoded = encode_entry(previous, entry)
 
     assert encoded == expected.encode()
-    assert decode_entry(encoded) == (previous, entry)
+    decoded = decode_entry(encoded)
+    assert decoded == (previous, entry)
+    assert decode_entry(expected.encode()) is decoded
+
+
+def test_decode_refuses_non_exact_bytes_for_a_previously_decoded_envelope() -> None:
+    class BytesSubclass(bytes):
+        pass
+
+    encoded = b'{"baseline":[],"class":"genesis","payload":"","previous":null}'
+    decode_entry(encoded)
+
+    for other in (bytearray(encoded), memoryview(encoded), BytesSubclass(encoded)):
+        with pytest.raises(ChainStateInvalid, match="chain envelope must be exact bytes"):
+            decode_entry(cast(bytes, other))
+
+
+def test_decode_accepts_large_envelopes_without_retaining_them() -> None:
+    entry = IntentEntry(b"x" * 64 * 1024)
+    encoded = encode_entry(HEX_A, entry)
+
+    first = decode_entry(encoded)
+    second = decode_entry(encoded)
+    assert first == second == (HEX_A, entry)
+    assert first is not second
 
 
 def test_entry_digest_is_the_raw_lowercase_sha256() -> None:
@@ -204,8 +228,9 @@ def _json_bytes(value: dict[str, Any]) -> bytes:
     ),
 )
 def test_decode_refuses_every_malformed_external_envelope(malformed: bytes) -> None:
-    with pytest.raises(ChainStateInvalid):
-        decode_entry(malformed)
+    for _ in range(2):
+        with pytest.raises(ChainStateInvalid):
+            decode_entry(malformed)
 
 
 def test_decode_translates_excessive_json_nesting_to_chain_state_invalid() -> None:
