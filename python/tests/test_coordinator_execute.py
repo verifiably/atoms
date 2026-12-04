@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -118,6 +119,77 @@ def test_full_checks_are_constant_across_batch_sizes(coordinator_on, monkeypatch
 
     assert journal_full_checks == []
     assert counts[0] == counts[1]
+
+
+def test_large_registrations_decode_once_while_chain_scans_reread(
+    coordinator_on, monkeypatch
+) -> None:
+    from hashlib import sha256
+
+    from atoms.chain import inspect, model
+    from atoms.coordinator.commands import inspect_chain_detached
+    from atoms.core.effects import CreateFileNoClobber
+    from atoms.core.spec import build_spec
+    from tests.coordinator_support import ABSENT, POST
+
+    ingredients = coordinator_on()
+    _enable_commands(ingredients, monkeypatch)
+    backend, project_root, metadata_root, storage = ingredients
+    root = Path(project_root)
+    (root / "d").mkdir()
+    _register(ingredients, b"root", ())
+
+    canonical_parses: Counter[str] = Counter()
+    reads: Counter[str] = Counter()
+    decode = model._decode_obj
+    read = inspect.read_leaf
+
+    def count_decode(raw):
+        result = decode(raw)
+        if type(result[1]) is model.RegisteredEntry:
+            canonical_parses[result[1].txid] += 1
+        return result
+
+    def count_read(backend, chain_fd, name):
+        data = read(backend, chain_fd, name)
+        if data is not None and 65_536 < len(data) <= 524_288:
+            reads[name] += 1
+        return data
+
+    monkeypatch.setattr(model, "_decode_obj", count_decode)
+    monkeypatch.setattr(inspect, "read_leaf", count_read)
+    outcomes = []
+    for batch in range(3):
+        paths = [f"d/{sha256(f'{batch}:{index}'.encode()).hexdigest()}" for index in range(256)]
+        spec = build_spec(
+            consumer_tag="test",
+            intent_digest="sha256:" + "7" * 64,
+            initial_surface=dict.fromkeys(paths, ABSENT),
+            final_surface=dict.fromkeys(paths, POST),
+            effects=[
+                CreateFileNoClobber(effect_id=f"e{index}", path=path, post=POST)
+                for index, path in enumerate(paths)
+            ],
+            registered_paths=paths,
+        )
+        outcome = run_transaction(
+            backend, project_root, metadata_root, storage, spec,
+            DictPayloads({digest_of(AFTER): AFTER}),
+        )
+        assert outcome.outcome is ChainOutcome.COMMITTED
+        assert all((root / path).read_bytes() == AFTER for path in paths)
+        outcomes.append(outcome)
+
+    submit_reads = reads.copy()
+    inspection = inspect_chain_detached(backend, project_root)
+    assert type(inspection) is inspect.WellFormedChain
+    assert inspection.pending == ()
+    assert len(inspection.entries) == 7
+    assert inspection.tip == outcomes[-1].settlement
+    for outcome in outcomes:
+        assert submit_reads[outcome.registration] > 0
+        assert reads[outcome.registration] == submit_reads[outcome.registration] + 1
+    assert [canonical_parses[outcome.txid] for outcome in outcomes] == [1, 1, 1]
 
 
 def test_unregistered_root_refuses_before_a_transaction_write(

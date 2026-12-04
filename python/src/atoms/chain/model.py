@@ -556,10 +556,11 @@ def decode_entry(data: bytes) -> tuple[str | None, Entry]:
     """Decode untrusted canonical chain bytes, rejecting every other representation."""
 
     _require(type(data) is bytes, ChainStateInvalid, "chain envelope must be exact bytes")
-    # Limit retained bytes even when a valid envelope carries a large payload or surface.
-    if len(data) > 64 * 1024:
-        return _decode_canonical_entry(data)
-    return _decode_cached_entry(data)
+    if len(data) <= 64 * 1024:
+        return _decode_cached_entry(data)
+    if len(data) <= 512 * 1024:
+        return _decode_large_cached_entry(data)
+    return _decode_canonical_entry(data)
 
 
 def _decode_canonical_entry(data: bytes) -> tuple[str | None, Entry]:
@@ -590,6 +591,8 @@ def _decode_canonical_entry(data: bytes) -> tuple[str | None, Entry]:
 
 # Entry fields are frozen and contain only immutable values.
 _decode_cached_entry = lru_cache(maxsize=1024)(_decode_canonical_entry)
+# Large registrations get their own small tier so they cannot displace small entries.
+_decode_large_cached_entry = lru_cache(maxsize=4)(_decode_canonical_entry)
 
 
 def entry_digest(data: bytes) -> str:

@@ -38,7 +38,7 @@ from atoms.chain.model import (
     encode_entry,
     entry_digest,
 )
-from atoms.chain.read import STAGING_LEAF, validate_chain
+from atoms.chain.read import STAGING_LEAF, SurvivorDisposition, validate_chain
 from atoms.coordinator.commands import inspect_chain, inspect_chain_detached, read_chain
 from atoms.core.errors import ProtocolError
 from atoms.core.scratch import CHAIN_LEAF
@@ -132,6 +132,92 @@ def _both_surfaces(chain: Chain, kind: DefectKind, subject: str | None) -> Chain
 # --------------------------------------------------------------------------- #
 # The directory-constructible fabrications.
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("change", ["changed-bytes", "removed", "noncanonical", "wrong-parent"])
+def test_a_warm_large_entry_preserves_the_first_defect(
+    chain: Chain, monkeypatch, change: str
+) -> None:
+    from atoms.chain import inspect
+
+    genesis = chain.put(None, GenesisEntry(b"head" * 18_000, ()))
+    successor = chain.put(genesis, IntentEntry(b"successor"))
+    prefix = chain.directory / genesis
+    envelope = prefix.read_bytes()
+    assert 65_536 < len(envelope) <= 524_288
+    observed: list[str] = []
+    read_leaf = inspect.read_leaf
+
+    def trace_leaf(backend, chain_fd, name):
+        observed.append(name)
+        return read_leaf(backend, chain_fd, name)
+
+    monkeypatch.setattr(inspect, "read_leaf", trace_leaf)
+
+    def damage_and_inspect() -> tuple[ChainDefect, list[str]]:
+        observed.clear()
+        added = None
+        if change == "changed-bytes":
+            prefix.write_bytes(envelope + b" ")
+            expected = DefectKind.NAME_BYTES_MISMATCH, genesis
+        elif change == "removed":
+            prefix.unlink()
+            expected = DefectKind.GENESIS_COUNT, None
+        elif change == "noncanonical":
+            prefix.unlink()
+            payload = b" " + envelope
+            digest = entry_digest(payload)
+            added = chain.directory / digest
+            added.write_bytes(payload)
+            expected = DefectKind.UNDECODABLE_ENTRY, digest
+        else:
+            digest = chain.put(MISSING, IntentEntry(b"stranded"))
+            added = chain.directory / digest
+            expected = DefectKind.MISSING_PREDECESSOR, digest
+        try:
+            defect = _both_surfaces(chain, *expected)
+            return defect, observed.copy()
+        finally:
+            if added is not None:
+                added.unlink()
+            prefix.write_bytes(envelope)
+
+    cold, cold_reads = damage_and_inspect()
+    warm_chain = chain.inspect()
+    assert type(warm_chain) is WellFormedChain
+    assert warm_chain.tip == successor
+
+    warm, warm_reads = damage_and_inspect()
+
+    assert warm == cold
+    assert warm_reads == cold_reads
+    if change == "removed":
+        assert warm_reads == [successor, successor]
+    else:
+        assert warm.subject in warm_reads
+
+
+def test_a_warm_large_entry_preserves_staged_envelope_disposition(chain: Chain) -> None:
+    genesis = chain.put(None, GenesisEntry(b"head" * 19_000, ()))
+    entry = IntentEntry(b"survivor")
+    chain.stage(genesis, entry)
+    envelope = encode_entry(genesis, entry)
+    stale = encode_entry(MISSING, entry)
+
+    for _ in range(2):
+        unplanned = validate_chain(chain.backend, chain.chain_fd)
+        planned = validate_chain(chain.backend, chain.chain_fd, (envelope,))
+        (remove,) = unplanned.survivors
+        (finish,) = planned.survivors
+        assert (remove.name, remove.disposition, remove.envelope) == (
+            STAGING_LEAF, SurvivorDisposition.REMOVE, None
+        )
+        assert (finish.name, finish.disposition, finish.envelope) == (
+            STAGING_LEAF, SurvivorDisposition.FINISH, envelope
+        )
+        assert unplanned.tip == planned.tip == genesis
+        with pytest.raises(ProtocolError, match="derive from the validated tip"):
+            validate_chain(chain.backend, chain.chain_fd, (stale,))
 
 
 def test_a_non_digest_leaf_name_is_a_foreign_leaf(chain: Chain) -> None:
