@@ -209,6 +209,26 @@ def test_workspace_creation_cleans_up_if_closing_a_parent_fails(opened_store, mo
     assert opened_store.list_workspaces() == ()
 
 
+def test_workspace_creation_cleans_up_if_reading_its_identity_fails(opened_store, monkeypatch):
+    stat_child = os.stat
+    failure = OSError(errno.EIO, "workspace identity lookup failed")
+    failed = False
+
+    def fail_once(path, *args, **kwargs):
+        nonlocal failed
+        result = stat_child(path, *args, **kwargs)
+        if not failed and path == "tx1" and kwargs.get("dir_fd") is not None:
+            failed = True
+            raise failure
+        return result
+
+    monkeypatch.setattr(os, "stat", fail_once)
+    with pytest.raises(OSError) as caught:
+        opened_store.create_workspace("tx1")
+    assert caught.value is failure
+    assert opened_store.list_workspaces() == ()
+
+
 def test_creation_refuses_when_either_directory_exists(opened_store):
     opened_store.create_workspace("tx1").close()
     with pytest.raises(ProtocolError) as caught:

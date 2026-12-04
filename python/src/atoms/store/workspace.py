@@ -211,7 +211,7 @@ def _open_both(store: Store, txid: str, staging_parent: int, work_parent: int) -
 
 
 def _discard_created_directories(
-    store: Store, txid: str, created: dict[str, os.stat_result], failure: BaseException
+    store: Store, txid: str, created: dict[str, os.stat_result | None], failure: BaseException
 ) -> None:
     from atoms.store.connection import gate
 
@@ -223,7 +223,7 @@ def _discard_created_directories(
                 current = _stat_or_none(parent_fd, txid)
                 if current is None:
                     continue
-                if not os.path.samestat(identity, current):
+                if identity is not None and not os.path.samestat(identity, current):
                     failure.add_note(f"workspace cleanup left the replacement at {parent}/{txid}")
                     continue
                 gate(store._binding)
@@ -243,7 +243,7 @@ def create_workspace(store: Store, txid: str) -> Workspace:
     require_identifier("txid", txid)
     staging_parent, work_parent = _parent_fds(store)
     parents = {STAGING_PARENT: staging_parent, WORK_PARENT: work_parent}
-    created: dict[str, os.stat_result] = {}
+    created: dict[str, os.stat_result | None] = {}
     workspace = None
     try:
         try:
@@ -256,6 +256,8 @@ def create_workspace(store: Store, txid: str) -> Workspace:
             for parent, parent_fd in parents.items():
                 gate(store._binding)
                 backend.mkdir_child(parent_fd, txid, 0o700)
+                # A successful mkdir under the lease is owned even if the stat fails.
+                created[parent] = None
                 created[parent] = os.stat(txid, dir_fd=parent_fd, follow_symlinks=False)
             for parent_fd in parents.values():
                 backend.flush_directory(parent_fd)
