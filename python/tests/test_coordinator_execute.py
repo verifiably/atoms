@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections import Counter
 from pathlib import Path
@@ -126,8 +127,8 @@ def test_large_registrations_decode_once_while_chain_scans_reread(
 ) -> None:
     from hashlib import sha256
 
-    from atoms.chain import inspect, model
-    from atoms.coordinator.commands import inspect_chain_detached
+    from atoms.chain import inspect, model, read
+    from atoms.coordinator import commands
     from atoms.core.effects import CreateFileNoClobber
     from atoms.core.spec import build_spec
     from tests.coordinator_support import ABSENT, POST
@@ -142,7 +143,11 @@ def test_large_registrations_decode_once_while_chain_scans_reread(
     canonical_parses: Counter[str] = Counter()
     reads: Counter[str] = Counter()
     decode = model._decode_obj
-    read = inspect.read_leaf
+    read_leaf = inspect.read_leaf
+    scan_directory = inspect.scan_chain_directory
+    scanned_leaves: list[str] = []
+    scans: list[frozenset[str]] = []
+    submit_scans: list[tuple[frozenset[str], ...]] = []
 
     def count_decode(raw):
         result = decode(raw)
@@ -151,12 +156,23 @@ def test_large_registrations_decode_once_while_chain_scans_reread(
         return result
 
     def count_read(backend, chain_fd, name):
-        data = read(backend, chain_fd, name)
+        scanned_leaves.append(name)
+        data = read_leaf(backend, chain_fd, name)
         if data is not None and 65_536 < len(data) <= 524_288:
             reads[name] += 1
         return data
 
+    def count_scan(backend, chain_fd):
+        expected = sorted(os.listdir(chain_fd))
+        scanned_leaves.clear()
+        result = scan_directory(backend, chain_fd)
+        assert scanned_leaves == expected
+        scans.append(frozenset(scanned_leaves))
+        return result
+
     monkeypatch.setattr(model, "_decode_obj", count_decode)
+    monkeypatch.setattr(commands, "_scan_chain_directory", count_scan)
+    monkeypatch.setattr(read, "scan_chain_directory", count_scan)
     monkeypatch.setattr(inspect, "read_leaf", count_read)
     outcomes = []
     for batch in range(3):
@@ -179,16 +195,25 @@ def test_large_registrations_decode_once_while_chain_scans_reread(
         assert outcome.outcome is ChainOutcome.COMMITTED
         assert all((root / path).read_bytes() == AFTER for path in paths)
         outcomes.append(outcome)
+        submit_scans.append(tuple(scans))
+        scans.clear()
 
     submit_reads = reads.copy()
-    inspection = inspect_chain_detached(backend, project_root)
+    inspection = commands.inspect_chain_detached(backend, project_root)
     assert type(inspection) is inspect.WellFormedChain
     assert inspection.pending == ()
     assert len(inspection.entries) == 7
     assert inspection.tip == outcomes[-1].settlement
-    for outcome in outcomes:
-        assert submit_reads[outcome.registration] > 0
-        assert reads[outcome.registration] == submit_reads[outcome.registration] + 1
+    history = frozenset((inspection.genesis_digest,))
+    for outcome, observed_scans in zip(outcomes, submit_scans, strict=True):
+        registered = history | {outcome.registration}
+        settled = registered | {outcome.settlement}
+        # Compare the pre-registration, registered and settled scan groups.
+        assert observed_scans == (history,) * 5 + (registered,) * 2 + (settled,) * 3
+        history = settled
+    assert scans == [history]
+    assert [submit_reads[outcome.registration] for outcome in outcomes] == [25, 15, 5]
+    assert [reads[outcome.registration] for outcome in outcomes] == [26, 16, 6]
     assert [canonical_parses[outcome.txid] for outcome in outcomes] == [1, 1, 1]
 
 

@@ -138,7 +138,7 @@ def _both_surfaces(chain: Chain, kind: DefectKind, subject: str | None) -> Chain
 def test_a_warm_large_entry_preserves_the_first_defect(
     chain: Chain, monkeypatch, change: str
 ) -> None:
-    from atoms.chain import inspect
+    from atoms.chain import inspect, model
 
     genesis = chain.put(None, GenesisEntry(b"head" * 18_000, ()))
     successor = chain.put(genesis, IntentEntry(b"successor"))
@@ -154,7 +154,7 @@ def test_a_warm_large_entry_preserves_the_first_defect(
 
     monkeypatch.setattr(inspect, "read_leaf", trace_leaf)
 
-    def damage_and_inspect() -> tuple[ChainDefect, list[str]]:
+    def damage_and_inspect(*, detached: bool) -> tuple[str, list[str]]:
         observed.clear()
         added = None
         if change == "changed-bytes":
@@ -175,26 +175,45 @@ def test_a_warm_large_entry_preserves_the_first_defect(
             added = chain.directory / digest
             expected = DefectKind.MISSING_PREDECESSOR, digest
         try:
-            defect = _both_surfaces(chain, *expected)
-            return defect, observed.copy()
+            if detached:
+                result = chain.inspect()
+                assert type(result) is MalformedChain
+                assert (result.defect.kind, result.defect.subject) == expected
+                return result.defect.detail, observed.copy()
+            with pytest.raises(ChainStateInvalid) as caught:
+                validate_chain(chain.backend, chain.chain_fd)
+            return str(caught.value), observed.copy()
         finally:
             if added is not None:
                 added.unlink()
             prefix.write_bytes(envelope)
 
-    cold, cold_reads = damage_and_inspect()
-    warm_chain = chain.inspect()
-    assert type(warm_chain) is WellFormedChain
-    assert warm_chain.tip == successor
+    cold_results = []
+    for detached in (True, False):
+        model._decode_cached_entry.cache_clear()
+        cache = model._decode_large_cached_entry
+        cache.cache_clear()
 
-    warm, warm_reads = damage_and_inspect()
+        cold = damage_and_inspect(detached=detached)
+        assert cache.cache_info().hits == 0
 
-    assert warm == cold
-    assert warm_reads == cold_reads
-    if change == "removed":
-        assert warm_reads == [successor, successor]
-    else:
-        assert warm.subject in warm_reads
+        if detached:
+            valid = chain.inspect()
+            assert type(valid) is WellFormedChain
+        else:
+            valid = validate_chain(chain.backend, chain.chain_fd)
+        assert valid.tip == successor
+        hits = cache.cache_info().hits
+
+        warm = damage_and_inspect(detached=detached)
+        assert warm == cold
+        if change == "removed":
+            assert warm[1] == [successor]
+        if change == "wrong-parent":
+            assert cache.cache_info().hits == hits + 1
+        cold_results.append(cold)
+
+    assert cold_results[0] == cold_results[1]
 
 
 def test_a_warm_large_entry_preserves_staged_envelope_disposition(chain: Chain) -> None:
