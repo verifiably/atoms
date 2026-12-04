@@ -25,6 +25,101 @@ def _record(metadata_root: str):
         ).fetchone()
 
 
+def test_full_checks_are_constant_across_batch_sizes(coordinator_on, monkeypatch) -> None:
+    from atoms.core.effects import CreateFileNoClobber
+    from atoms.core.spec import build_spec
+    from atoms.store import connection as store_connection
+    from atoms.store import records
+    from tests.coordinator_support import ABSENT, POST
+
+    events = []
+    connect = store_connection._connect
+    full_check = records.coherence_findings
+
+    class TracedConnection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, statement, *parameters):
+            cursor = self.connection.execute(statement, *parameters)
+            if statement == records.UPDATE_JOURNAL_STATE:
+                state, _, effect_id = parameters[0]
+                events.append(("journal", (effect_id, state)))
+            elif statement == "COMMIT":
+                events.append(("commit", None))
+            return cursor
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    def check(location):
+        def traced(connection, txid):
+            events.append((location, txid))
+            return full_check(connection, txid)
+
+        return traced
+
+    monkeypatch.setattr(
+        store_connection, "_connect", lambda binding: TracedConnection(connect(binding))
+    )
+    monkeypatch.setattr(store_connection, "coherence_findings", check("write"))
+    monkeypatch.setattr(records, "coherence_findings", check("read"))
+    counts = []
+    journal_full_checks = []
+    for size in (2, 8):
+        ingredients = coordinator_on()
+        _enable_commands(ingredients, monkeypatch)
+        backend, project_root, metadata_root, storage = ingredients
+        (Path(project_root) / "d").mkdir()
+        _register(ingredients, b"root", ())
+        effects = [
+            CreateFileNoClobber(effect_id=f"e{i}", path=f"d/{i}.txt", post=POST)
+            for i in range(size)
+        ]
+        spec = build_spec(
+            consumer_tag="test",
+            intent_digest="sha256:" + "7" * 64,
+            initial_surface={effect.path: ABSENT for effect in effects},
+            final_surface={effect.path: POST for effect in effects},
+            effects=effects,
+        )
+
+        events.clear()
+        outcome = run_transaction(
+            backend, project_root, metadata_root, storage, spec,
+            DictPayloads({digest_of(AFTER): AFTER}),
+        )
+
+        assert outcome.outcome is ChainOutcome.COMMITTED
+        assert _record(metadata_root) == (
+            TransactionState.COMMITTED.value, outcome.registration, outcome.settlement
+        )
+        assert all((Path(project_root) / effect.path).read_bytes() == AFTER for effect in effects)
+        committed_steps = []
+        pending = []
+        for event in events:
+            if event[0] != "commit":
+                pending.append(event)
+                continue
+            journals = [value for kind, value in pending if kind == "journal"]
+            if journals:
+                (step,) = journals
+                committed_steps.append(step)
+                journal_full_checks.extend(
+                    step for kind, _ in pending if kind in ("write", "read")
+                )
+            pending.clear()
+        assert committed_steps == [
+            (f"e{i}", state) for i in range(size) for state in ("started", "done")
+        ]
+        counts.append(tuple(sum(kind == location for kind, _ in events)
+                            for location in ("write", "read")))
+        assert all(counts[-1])
+
+    assert journal_full_checks == []
+    assert counts[0] == counts[1]
+
+
 def test_unregistered_root_refuses_before_a_transaction_write(
     coordinator_on, leased, monkeypatch
 ) -> None:

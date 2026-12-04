@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
@@ -25,7 +26,7 @@ from atoms.core.recovery.model import (
     RollbackResult,
     TransactionState,
 )
-from atoms.store import records
+from atoms.store import connection, records
 from atoms.store.errors import MetadataStoreInvalid
 from atoms.store.records import (
     COHERENCE_RULES,
@@ -50,6 +51,7 @@ from atoms.store.records import (
 )
 from tests.store_support import (
     APPROVAL_EVIDENCE,
+    CommitFails,
     CorruptsStatement,
     commit_record,
     digest_of,
@@ -295,18 +297,12 @@ def _state(payload: bytes, byte_len: int | None = None):
     )
 
 
-def test_referenced_digests_include_an_intermediate_postimage():
-    """Measured: `ReplaceFile(p, A->B)` + `ReplaceFile(p, B->C)` puts B in neither surface.
-
-    The initial surface has A and the final has C. Before this repair the helper missed B
-    entirely, so `connection.py`'s barrier refused a promoted B as unreferenced -- and not
-    promoting it would leave the effect executor without the bytes it must publish.
-    """
+def _intermediate_spec():
     from atoms.core.effects import ReplaceFile
     from atoms.core.spec import build_spec
 
     a, b, c = _state(b"aaa"), _state(b"bbb"), _state(b"ccc")
-    spec = build_spec(
+    return build_spec(
         consumer_tag="test",
         intent_digest="sha256:" + "3" * 64,
         initial_surface={"p": a},
@@ -317,10 +313,16 @@ def test_referenced_digests_include_an_intermediate_postimage():
         ],
     )
 
-    assert {digest for digest, _ in referenced_digests(spec)} == {
-        a.content_hash,
-        b.content_hash,
-        c.content_hash,
+
+def test_referenced_digests_include_an_intermediate_postimage():
+    """Measured: `ReplaceFile(p, A->B)` + `ReplaceFile(p, B->C)` puts B in neither surface.
+
+    The initial surface has A and the final has C. Before this repair the helper missed B
+    entirely, so `connection.py`'s barrier refused a promoted B as unreferenced -- and not
+    promoting it would leave the effect executor without the bytes it must publish.
+    """
+    assert {digest for digest, _ in referenced_digests(_intermediate_spec())} == {
+        digest_of(b"aaa"), digest_of(b"bbb"), digest_of(b"ccc"),
     }
 
 
@@ -796,6 +798,326 @@ def test_journal_writes_keep_refusing_invalid_spec_text(opened_store, store_bind
             assert raw.execute(SELECT_EFFECTS, ("tx1",)).fetchone()[2] == "pending"
     finally:
         raw.close()
+
+
+def _write_journal(store, effect_id="only", *, txid="tx1", state=JournalState.DONE):
+    with store.transaction() as txn:
+        txn.set_journal_state(txid, effect_id, state)
+
+
+def _warm_journal(store, spec, *contents, txid="tx1"):
+    commit_record(store, txid, spec, *contents)
+    with store.transaction() as txn:
+        txn.set_transaction_state(txid, TransactionState.APPLYING)
+    effect_id = spec.effects[0].effect_id
+    _write_journal(store, effect_id, txid=txid, state=JournalState.STARTED)
+    return effect_id
+
+
+@pytest.mark.parametrize(("rule", "prepare", "corrupt"), CROSS_ROW_CASES)
+def test_external_corruption_invalidates_a_warm_journal(
+    opened_store, store_binding, rule, prepare, corrupt
+):
+    spec = prepare()
+    contents = (b"before", b"after") if prepare is replace_spec else ()
+    effect_id = _warm_journal(opened_store, spec, *contents)
+    next_state = JournalState.UNDO_STARTED
+    with connection.open_store(store_binding) as cold, closing(raw_connect(store_binding)) as raw:
+        assert raw.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        raw.execute("BEGIN IMMEDIATE")
+        corrupt(raw)
+        raw.execute("COMMIT")
+        assert any(finding.startswith(f"{rule}: ") for finding in coherence_findings(raw, "tx1"))
+        before = raw.execute(SELECT_EFFECTS, ("tx1",)).fetchall()
+        with pytest.raises(ProtocolError) as expected:
+            _write_journal(cold, effect_id, state=next_state)
+        for _ in range(2):
+            with pytest.raises(type(expected.value)) as actual:
+                _write_journal(opened_store, effect_id, state=next_state)
+            assert str(actual.value) == str(expected.value)
+            assert raw.execute(SELECT_EFFECTS, ("tx1",)).fetchall() == before
+        if any(row[0] == effect_id for row in before):
+            assert rule in str(expected.value)
+
+
+def test_invalidated_journal_preserves_the_trigger_as_first_refusal(opened_store, store_binding):
+    from atoms.store.connection import open_store
+
+    _warm_journal(opened_store, _only_spec())
+    with open_store(store_binding) as cold, closing(raw_connect(store_binding)) as raw:
+        _plant_spec_json(raw, " " + canonical_json(_only_spec()), ONE_EFFECT_ROW)
+        for store in (cold, opened_store, opened_store):
+            with pytest.raises(sqlite3.IntegrityError, match="requires applying"):
+                _write_journal(store, state=JournalState.STARTED)
+            assert raw.execute(SELECT_EFFECTS, ("tx1",)).fetchone()[2] == "pending"
+
+
+def test_external_commit_at_lock_release_invalidates_the_renewed_proof(
+    opened_store, store_binding, monkeypatch
+):
+    conn = opened_store._connection
+    with closing(raw_connect(store_binding)) as writer:
+        armed = False
+
+        class WriteAfterCommit:
+            def execute(self, statement, *parameters):
+                cursor = conn.execute(statement, *parameters)
+                if statement == "COMMIT" and armed:
+                    writer.execute("INSERT INTO active VALUES (0, 'ghost')")
+                return cursor
+
+            def __getattr__(self, name):
+                return getattr(conn, name)
+
+        monkeypatch.setattr(opened_store, "_connection", WriteAfterCommit())
+        _warm_journal(opened_store, _only_spec())
+        armed = True
+        _write_journal(opened_store)
+        assert writer.execute(SELECT_ACTIVE).fetchone() == ("ghost",)
+        for _ in range(2):
+            with pytest.raises(ProtocolError, match=RULE_ACTIVE_RECORD):
+                _write_journal(opened_store, state=JournalState.UNDO_STARTED)
+            assert writer.execute(SELECT_EFFECTS, ("tx1",)).fetchone()[2] == "done"
+
+
+def _count_barrier_checks(monkeypatch):
+    checks = []
+    check = connection.coherence_findings
+
+    def count(conn, txid):
+        checks.append(txid)
+        return check(conn, txid)
+
+    monkeypatch.setattr(connection, "coherence_findings", count)
+    return checks
+
+
+@pytest.mark.parametrize("when", ["between", "in-body"])
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "CREATE TABLE main.extra(value)",
+        "CREATE TEMP TABLE extra(value)",
+        "CREATE TEMP TRIGGER extra AFTER UPDATE ON main.effect BEGIN SELECT 1; END",
+    ],
+)
+def test_ddl_only_invalidates_a_warm_journal(opened_store, monkeypatch, ddl, when):
+    conn = opened_store._connection
+    _warm_journal(opened_store, _only_spec())
+    checks = _count_barrier_checks(monkeypatch)
+    before = conn.total_changes
+    if when == "between":
+        conn.execute(ddl)
+    with opened_store.transaction() as txn:
+        txn.set_journal_state("tx1", "only", JournalState.DONE)
+        if when == "in-body":
+            conn.execute(ddl)
+        assert conn.total_changes == before + 1
+    assert checks == ["tx1"]
+    _write_journal(opened_store, state=JournalState.UNDO_STARTED)
+    assert checks == ["tx1", "tx1"]
+    conn.execute("DROP TRIGGER extra" if "TRIGGER" in ddl else "DROP TABLE extra")
+    _write_journal(opened_store, state=JournalState.UNDONE)
+    _write_journal(opened_store, state=JournalState.PENDING)
+    assert checks == ["tx1", "tx1", "tx1"]
+
+
+@pytest.mark.parametrize("when", ["between", "in-body"])
+def test_same_connection_row_write_invalidates_a_warm_journal(opened_store, when):
+    _warm_journal(opened_store, _only_spec())
+    conn = opened_store._connection
+    extra_row = "INSERT INTO effect VALUES ('tx1', 'extra', 'create_directory', 'pending')"
+    if when == "between":
+        conn.execute(extra_row)
+    with pytest.raises(ProtocolError, match=RULE_EFFECT_COVERAGE), opened_store.transaction() as txn:
+        if when == "in-body":
+            conn.execute(extra_row)
+        txn.set_journal_state("tx1", "only", JournalState.DONE)
+    rows = conn.execute(SELECT_EFFECTS, ("tx1",)).fetchall()
+    assert ("only", "create_directory", "started") in rows
+    if when == "between":
+        assert ("extra", "create_directory", "pending") in rows
+    else:
+        assert len(rows) == 1
+
+
+@pytest.mark.parametrize("mode", ["second-journal", "no-op", "two-txids", "promotion", "wrong-txid"])
+def test_other_store_mutations_force_full_validation(opened_store, monkeypatch, mode):
+    commit_record(opened_store, "tx2", _only_spec())
+    _warm_journal(opened_store, _only_spec())
+    checks = _count_barrier_checks(monkeypatch)
+    with opened_store.transaction() as txn:
+        if mode == "wrong-txid":
+            txn.set_journal_state("tx2", "only", JournalState.DONE)
+        else:
+            txn.set_journal_state("tx1", "only", JournalState.DONE)
+        if mode == "second-journal":
+            txn.set_journal_state("tx1", "only", JournalState.UNDO_STARTED)
+        elif mode == "no-op":
+            txn.set_active(None)
+        elif mode == "two-txids":
+            txn.set_journal_state("tx2", "only", JournalState.DONE)
+        elif mode == "promotion":
+            with opened_store.create_workspace("tx1") as workspace:
+                txn.promote_staging(workspace, ())
+    assert checks == {
+        "second-journal": ["tx1"],
+        "no-op": ["tx1"],
+        "two-txids": ["tx1", "tx2"],
+        "promotion": ["tx1"],
+        "wrong-txid": ["tx2"],
+    }[mode]
+
+
+@pytest.mark.parametrize("corrupt_other_row", [False, True])
+def test_journal_and_promotion_preserve_barrier_refusal_order(
+    opened_store, store_binding, corrupt_other_row
+):
+    from atoms.store.blobs import StagedBlob
+    from tests.store_support import stage
+
+    _warm_journal(opened_store, _only_spec())
+    content = b"unreferenced"
+    digest = digest_of(content)
+    with closing(raw_connect(store_binding)) as raw:
+        if corrupt_other_row:
+            raw.execute("INSERT INTO effect VALUES ('tx1', 'extra', 'create_directory', 'pending')")
+        first = RULE_EFFECT_COVERAGE if corrupt_other_row else "promoted digests"
+        with opened_store.create_workspace("tx1") as workspace:
+            stage(workspace, "extra", content)
+            with pytest.raises(ProtocolError, match=first), opened_store.transaction() as txn:
+                txn.set_journal_state("tx1", "only", JournalState.DONE)
+                txn.promote_staging(workspace, (StagedBlob("extra", digest, len(content)),))
+        assert raw.execute(
+            "SELECT journal_state FROM effect WHERE txid = 'tx1' AND effect_id = 'only'"
+        ).fetchone() == ("started",)
+        assert raw.execute("SELECT 1 FROM blob WHERE digest = ?", (digest,)).fetchone() is None
+
+
+def test_journal_proof_belongs_to_the_connection(opened_store, store_binding, monkeypatch):
+    _warm_journal(opened_store, _only_spec())
+    checks = _count_barrier_checks(monkeypatch)
+    with closing(connection._connect(store_binding)) as replacement, monkeypatch.context() as patch:
+        connection.apply_connection_profile(replacement)
+        patch.setattr(opened_store, "_connection", replacement)
+        _write_journal(opened_store)
+        _write_journal(opened_store, state=JournalState.UNDO_STARTED)
+        assert checks == ["tx1"]
+
+
+@pytest.mark.parametrize("mode", ["rollback", "poison", "failed-commit", "failed-begin", "reopen"])
+def test_failed_or_closed_writers_require_a_fresh_full_check(
+    opened_store, store_binding, monkeypatch, mode
+):
+    checks = _count_barrier_checks(monkeypatch)
+    conn = opened_store._connection
+    if mode == "failed-commit":
+        class FailOneCommit(CommitFails):
+            armed = False
+
+            def execute(self, statement, *parameters):
+                if self.armed:
+                    return super().execute(statement, *parameters)
+                return conn.execute(statement, *parameters)
+
+        proxy = FailOneCommit(conn)
+        monkeypatch.setattr(opened_store, "_connection", proxy)
+    _warm_journal(opened_store, _only_spec())
+    checks.clear()
+    if mode == "rollback":
+        with pytest.raises(RuntimeError, match="body failed"), opened_store.transaction() as txn:
+            txn.set_journal_state("tx1", "only", JournalState.DONE)
+            raise RuntimeError("body failed")
+    elif mode == "poison":
+        with pytest.raises(ProtocolError, match="poisoned"), opened_store.transaction() as txn:
+            txn.set_journal_state("tx1", "only", JournalState.DONE)
+            with pytest.raises(ProtocolError, match="ghost"):
+                txn.set_journal_state("tx1", "ghost", JournalState.DONE)
+    elif mode == "failed-commit":
+        proxy.armed = True
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            _write_journal(opened_store)
+        assert checks == []
+        proxy.armed = False
+    elif mode == "failed-begin":
+        conn.execute("PRAGMA busy_timeout = 1")
+        with closing(raw_connect(store_binding)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                _write_journal(opened_store)
+            writer.execute("ROLLBACK")
+    else:
+        opened_store.close()
+
+    with closing(raw_connect(store_binding)) as raw:
+        assert raw.execute(SELECT_EFFECTS, ("tx1",)).fetchone()[2] == "started"
+        if mode == "reopen":
+            with connection.open_store(store_binding) as reopened:
+                _write_journal(reopened)
+        else:
+            _write_journal(opened_store)
+        assert checks == ["tx1"]
+        assert raw.execute(SELECT_EFFECTS, ("tx1",)).fetchone()[2] == "done"
+
+
+@pytest.mark.parametrize("change", ["other-effect", "intermediate-blob", "conflicting-length"])
+def test_warm_journal_rechecks_other_effects_and_all_declared_lengths(
+    opened_store, store_binding, change
+):
+    spec = _intermediate_spec()
+    _warm_journal(opened_store, spec, b"aaa", b"bbb", b"ccc")
+    with closing(raw_connect(store_binding)) as raw:
+        if change == "other-effect":
+            raw.execute("DELETE FROM effect WHERE effect_id = 'e2'")
+            rule = RULE_EFFECT_COVERAGE
+        elif change == "intermediate-blob":
+            raw.execute("DELETE FROM blob WHERE digest = ?", (digest_of(b"bbb"),))
+            rule = RULE_BLOB_ROW_PRESENT
+        else:
+            # One digest now has two declarations, only one of which can match the row.
+            # Keep the per-path timeline valid. The second path repeats a digest at
+            # its conflicting length without sharing the first path's state.
+            from atoms.core.effects import ReplaceFile
+            from atoms.core.spec import build_spec
+
+            other, original, wrong = _state(b"aaa"), _state(b"bbb"), _state(b"bbb", 40)
+            inconsistent = build_spec(
+                consumer_tag="test",
+                intent_digest="sha256:" + "5" * 64,
+                initial_surface={"p": other, "q": other},
+                final_surface={"p": original, "q": wrong},
+                effects=[
+                    ReplaceFile(effect_id="e1", path="p", pre=other, post=original),
+                    ReplaceFile(effect_id="e2", path="q", pre=other, post=wrong),
+                ],
+            )
+            _plant_spec_json(raw, canonical_json(inconsistent),
+                             (("e1", "replace_file"), ("e2", "replace_file")))
+            rule = RULE_BLOB_BYTE_LEN
+        assert any(finding.startswith(f"{rule}: ") for finding in coherence_findings(raw, "tx1"))
+        before = raw.execute(SELECT_EFFECTS, ("tx1",)).fetchall()
+        for _ in range(2):
+            with pytest.raises(ProtocolError, match=rule):
+                _write_journal(opened_store, "e1")
+            assert raw.execute(SELECT_EFFECTS, ("tx1",)).fetchall() == before
+
+
+def test_a_halted_record_cannot_renew_a_journal_proof(opened_store, monkeypatch):
+    _warm_journal(opened_store, _only_spec())
+    diagnostic = replace(
+        matching_diagnostic("only"),
+        journals=(EffectJournalState("only", JournalState.STARTED),),
+    )
+    with opened_store.transaction() as txn:
+        txn.set_transaction_state("tx1", TransactionState.HALTED)
+        txn.set_halt_diagnostic("tx1", diagnostic)
+    checks = _count_barrier_checks(monkeypatch)
+    _write_journal(opened_store, state=JournalState.STARTED)
+    for _ in range(2):
+        with pytest.raises(ProtocolError, match=RULE_DIAGNOSTIC_JOURNALS):
+            _write_journal(opened_store)
+        assert opened_store.read_record("tx1").journals == diagnostic.journals
+    assert checks == ["tx1", "tx1", "tx1"]
 
 
 def test_the_cross_row_matrix_covers_every_rule_on_read_side():

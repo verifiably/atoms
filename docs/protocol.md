@@ -146,6 +146,16 @@ compile_spec(spec)
     `DetachActive`, and clears `active`. `_roll_back` then re-raises the caught exception (translating `EffectMismatch` to `PreconditionRefused`, or raising
     `TransactionHalted` if classification returns `HaltPlan`).
 
+The Store can reuse a successful full coherence check for a subsequent write that changes only one
+journal row of the same present, non-halted transaction with no halt diagnostic. After acquiring the
+SQLite writer lock it checks the private connection identity, data version, main and temporary schema
+versions, and total row changes. It verifies one typed journal mutation, exactly one changed row,
+and unchanged schema versions at the barrier. The checked schema has the expected tables and
+triggers and an empty temporary catalog. The Store carries the new row count forward only after
+COMMIT succeeds, using the versions sampled under the lock. Other writes and invalidated checks
+take the full barrier, and public record loads always check full coherence. STARTED and DONE keep
+their individual commits and liveness gates.
+
 Standalone `append_intent(backend, project_root, metadata_root, storage, payload) -> str` enters `_writable_recovery_lease`, verifies no pending
 registration exists, appends an `IntentEntry(payload)` after the current chain tip, and returns its 64-hex digest.
 

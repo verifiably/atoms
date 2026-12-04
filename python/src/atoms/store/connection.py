@@ -7,6 +7,7 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Self
 
@@ -96,7 +97,14 @@ _SET_JOURNAL_MODE_WAL = "PRAGMA journal_mode = WAL"
 _READ_COMPILE_OPTIONS = "PRAGMA compile_options"
 _QUICK_CHECK = "PRAGMA quick_check"
 _FOREIGN_KEY_CHECK = "PRAGMA foreign_key_check"
-_READ_CATALOG = "SELECT type, name, tbl_name, sql FROM sqlite_schema"
+_READ_CATALOG = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema"
+_READ_TEMP_CATALOG = "SELECT 1 FROM temp.sqlite_schema LIMIT 1"
+_READ_DATA_VERSION = "PRAGMA main.data_version"
+_READ_MAIN_SCHEMA_VERSION = "PRAGMA main.schema_version"
+_READ_TEMP_SCHEMA_VERSION = "PRAGMA temp.schema_version"
+_SELECT_PROOF_STATE = (
+    "SELECT state, halt_diagnostic IS NOT NULL FROM transaction_record WHERE txid = ?"
+)
 
 _CONNECTION_PRAGMAS: tuple[tuple[str, str, str, object], ...] = (
     ("synchronous", "PRAGMA synchronous = FULL", "PRAGMA synchronous", 2),
@@ -474,6 +482,55 @@ def reopen_store(binding: ProjectBinding) -> sqlite3.Connection:
 _STORE_TOKEN = object()
 
 
+def _data_version(connection: sqlite3.Connection) -> int:
+    with translated("reading the store data version"):
+        return connection.execute(_READ_DATA_VERSION).fetchone()[0]
+
+
+def _schema_versions(connection: sqlite3.Connection) -> tuple[int, int]:
+    with translated("reading the main store schema version"):
+        main = connection.execute(_READ_MAIN_SCHEMA_VERSION).fetchone()[0]
+    with translated("reading the temporary store schema version"):
+        temp = connection.execute(_READ_TEMP_SCHEMA_VERSION).fetchone()[0]
+    return main, temp
+
+
+@dataclass(frozen=True, slots=True)
+class _JournalProof:
+    """A fully checked record and the private connection's in-lock counters."""
+
+    txid: str
+    connection: sqlite3.Connection
+    data_version: int
+    schema_versions: tuple[int, int]
+    total_changes: int
+
+    def matches_start(self, connection: sqlite3.Connection) -> bool:
+        return (
+            self.connection is connection
+            and self.total_changes == connection.total_changes
+            and self.data_version == _data_version(connection)
+            and self.schema_versions == _schema_versions(connection)
+        )
+
+
+def _seed_journal_proof(connection: sqlite3.Connection, txid: str) -> _JournalProof | None:
+    with translated("reading journal proof record state"):
+        row = connection.execute(_SELECT_PROOF_STATE, (txid,)).fetchone()
+    if row is None or row[0] == TransactionState.HALTED.value or row[1]:
+        return None
+    if _catalog(connection) != EXPECTED_CATALOG:
+        return None
+    with translated("reading the temporary catalog"):
+        temporary_object = connection.execute(_READ_TEMP_CATALOG).fetchone()
+    if temporary_object is not None:
+        return None
+    return _JournalProof(
+        txid, connection, _data_version(connection), _schema_versions(connection),
+        connection.total_changes,
+    )
+
+
 class _StoreTransaction:
     """The only object that can write a record row.
 
@@ -483,9 +540,18 @@ class _StoreTransaction:
     cannot'.
     """
 
-    __slots__ = ("_poisoned_by", "_promoted", "_spent", "_store", "_touched")
+    __slots__ = (
+        "_journal_proof", "_journal_write", "_mutations", "_poisoned_by", "_promoted",
+        "_spent", "_store", "_touched",
+    )
 
-    def __init__(self, store: Store, *, _construction_token: object | None = None) -> None:
+    def __init__(
+        self,
+        store: Store,
+        journal_proof: _JournalProof | None = None,
+        *,
+        _construction_token: object | None = None,
+    ) -> None:
         if _construction_token is not _STORE_TOKEN:
             raise TypeError("transactions are created only by Store.transaction()")
         self._store = store
@@ -493,6 +559,9 @@ class _StoreTransaction:
         self._touched: set[str] = set()
         self._promoted: dict[str, set[str]] = {}
         self._poisoned_by: BaseException | None = None
+        self._journal_proof = journal_proof
+        self._journal_write: str | None = None
+        self._mutations = 0
 
     def _require_current(self) -> Store:
         """Liveness first, then ownership -- the order is the diagnostic.
@@ -542,6 +611,7 @@ class _StoreTransaction:
         method opens with it, so the rule is checked rather than remembered.
         """
         store = self._require_current()
+        self._mutations += 1
         try:
             yield store
         except BaseException as caught:
@@ -551,8 +621,21 @@ class _StoreTransaction:
     def _spend(self) -> None:
         self._spent = True
 
-    def _run_barrier(self) -> None:
+    def _run_barrier(self) -> _JournalProof | None:
         store = self._require_current()
+        connection = store._connection
+        proof = self._journal_proof
+        if (
+            proof is not None
+            and self._mutations == 1
+            and self._journal_write == proof.txid
+            and proof.connection is connection
+            and connection.total_changes == proof.total_changes + 1
+            and _schema_versions(connection) == proof.schema_versions
+        ):
+            # The checked schema and one-row journal update preserve the prior findings.
+            store._require_live()
+            return replace(proof, total_changes=connection.total_changes)
         for txid in sorted(self._touched):
             store._require_live()
             findings = coherence_findings(store._connection, txid)
@@ -581,6 +664,10 @@ class _StoreTransaction:
                     + ". A committed blob row with no reference is invisible to both "
                     "reclaimers and would be stranded permanently"
                 )
+
+        if len(self._touched) == 1:
+            return _seed_journal_proof(connection, next(iter(self._touched)))
+        return None
 
     def promote_staging(
         self, workspace: Workspace, manifest: tuple[StagedBlob, ...]
@@ -700,6 +787,7 @@ class _StoreTransaction:
             require_identifier("txid", txid)
             require_identifier("effect_id", effect_id)
             value = require_member("state", state, JournalState)
+            changes_before = store._connection.total_changes
             with translated("updating a journal state"):
                 cursor = store._connection.execute(
                     UPDATE_JOURNAL_STATE, (value, txid, effect_id)
@@ -709,6 +797,8 @@ class _StoreTransaction:
                     f"no effect row for txid {txid!r} effect_id {effect_id!r}"
                 )
             self._touched.add(txid)
+            if store._connection.total_changes == changes_before + 1:
+                self._journal_write = txid
 
     def insert_root_operation(
         self,
@@ -799,6 +889,7 @@ class Store:
         "_binding",
         "_closed",
         "_connection",
+        "_journal_proof",
         "_workspaces",
     )
 
@@ -815,6 +906,7 @@ class Store:
         self._connection = connection
         self._closed = False
         self._active_transaction: _StoreTransaction | None = None
+        self._journal_proof: _JournalProof | None = None
         self._workspaces: set[Workspace] = set()
 
     def _require_live(self) -> None:
@@ -877,13 +969,17 @@ class Store:
 
     @contextmanager
     def transaction(self) -> Iterator[_StoreTransaction]:
+        proof, self._journal_proof = self._journal_proof, None
         self._require_live()
         self._require_no_transaction()
         with translated("beginning a transaction"):
             self._connection.execute(_BEGIN_IMMEDIATE)
-        txn = _StoreTransaction(self, _construction_token=_STORE_TOKEN)
-        self._active_transaction = txn
+        txn = None
         try:
+            if proof is not None and not proof.matches_start(self._connection):
+                proof = None
+            txn = _StoreTransaction(self, proof, _construction_token=_STORE_TOKEN)
+            self._active_transaction = txn
             yield txn
             txn._require_not_poisoned()
             # Re-assert ownership *before* the barrier reads anything. A body that
@@ -892,13 +988,15 @@ class Store:
             # `sqlite3.ProgrammingError` -- which the specification says a caller must never have to
             # interpret. `_require_current` names the real condition instead.
             txn._require_current()
-            txn._run_barrier()
+            successor = txn._run_barrier()
             gate(self._binding)
             with translated("committing"):
                 self._connection.execute(_COMMIT)
+            # Another writer can commit as soon as the lock is released. Publish the
+            # in-lock sample so the next BEGIN can detect that intervening commit.
+            self._journal_proof = successor
         except BaseException:
-            # Reached from five places: the caller's body, the poison check, the
-            # barrier, the gate, and a COMMIT that failed. The last is why the helper
+            # A failed COMMIT is why the helper
             # tests state rather than this being an `else:` branch -- a failed COMMIT
             # leaves the transaction OPEN (measured: `in_transaction` is still true
             # afterwards and the next BEGIN IMMEDIATE raises "cannot start a
@@ -908,7 +1006,8 @@ class Store:
             _rollback_quietly(self._connection)
             raise
         finally:
-            txn._spend()
+            if txn is not None:
+                txn._spend()
             self._active_transaction = None
 
     def close(self) -> None:
@@ -920,6 +1019,7 @@ class Store:
         if self._closed:
             return
         self._closed = True
+        self._journal_proof = None
         txn = self._active_transaction
         if txn is not None:
             _rollback_quietly(self._connection)
