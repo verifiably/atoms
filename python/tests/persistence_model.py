@@ -17,7 +17,7 @@ per the specification short list: `create_exclusive`, `create_or_open` when it c
 Store COMMITs share one sequencer with the recording backend (`attach_store_sequencer`):
 each successful `Store.transaction()` exit appends a `Commit` event labelled from the
 mutating `_StoreTransaction` method actually called inside it -- not from a precomputed,
-effect-counted schedule (`tests/test_coordinator_kill_matrix.py`'s `STORE_BARRIERS` can
+effect-counted schedule (`tests/coordinator/test_coordinator_kill_matrix.py`'s `STORE_BARRIERS` can
 hardcode nine names because every kill-matrix variant is single-effect; the exerciser's
 `corpus-write` and `archive-move` scenarios are not, so this file derives the label from
 the write that happened rather than from a position).
@@ -718,7 +718,7 @@ def attach_store_sequencer(
 ) -> None:
     """Wrap `Store.transaction` so each successful exit appends a labelled `Commit`.
 
-    Follows the wrapper shape `tests/execute_child.py:48-66`'s `_configure_store_cut`
+    Follows the wrapper shape `tests/fixtures/coordinator/execute_child.py:48-66`'s `_configure_store_cut`
     uses for its "after" cut -- run the original contextmanager to completion -- except
     on success it also backs up `atoms.db` and appends the event, rather than counting
     towards a kill countdown.
@@ -2117,7 +2117,7 @@ def _inspect(project_root: Path, metadata_root: Path, storage, allowlist) -> dic
 def durable_projection(project_root, metadata_root, storage, allowlist) -> dict | None:
     """`_inspect`'s canonical projection, serialized -- the one reader both children use.
 
-    `tests/coordinator_child.py` (the recovery placement) and `tests/execute_child.py`
+    `tests/fixtures/coordinator/coordinator_child.py` (the recovery placement) and `tests/fixtures/coordinator/execute_child.py`
     (the whole-cell placement) both call this rather than each growing its own projection
     reader, and the serializer is `tests/exerciser.py`'s, shared with the in-process
     `_durable_projection` -- so "the projection" means one thing in every process the
@@ -2621,7 +2621,7 @@ def run_cell_in_a_fresh_process(
 
     Steps 1 and 2 of `run_cell` are performed identically -- reconstruct, then
     `realign_durable_identities` before anything recovers, then the family's drift -- and
-    the lease entry that follows is `tests/coordinator_child.py`, the same child the kill
+    the lease entry that follows is `tests/fixtures/coordinator/coordinator_child.py`, the same child the kill
     matrix's `_recover` spawns, rather than an in-process `root._recovery_lease`. The
     child builds its own allowlist from its own roots, so nothing about the parent's
     patched module state can leak into the placement being measured; that is the point of
@@ -2636,7 +2636,7 @@ def run_cell_in_a_fresh_process(
     compare) and `torn_blobs` (a reconstructed cut can carry a durable `blob` row whose
     bytes were still pending, which is a defect anywhere else and a fact here).
     """
-    from tests.test_coordinator_kill_matrix import _recover
+    from tests.coordinator.test_coordinator_kill_matrix import _recover
 
     project_root, metadata_root = cell_roots(ext4_volume, slot)
     project_root.mkdir()

@@ -45,7 +45,7 @@ from atoms.core.scratch import CHAIN_LEAF
 from atoms.fs import audit
 from atoms.fs.audit import AuditedBackend
 from atoms.fs.linux import LinuxBackend
-from tests.test_coordinator_commands import (
+from tests.coordinator.test_coordinator_commands import (
     _durable_entries,
     _enable_commands,
     _register,
@@ -814,7 +814,7 @@ def test_an_empty_chain_directory_splits_on_the_live_record(
     coordinator_on, leased, monkeypatch
 ) -> None:
     """Contract:  last two rows, pinned as a pair rather than one of them alone."""
-    from tests.store_support import APPROVAL_EVIDENCE, one_effect_spec
+    from tests.fixtures.store.store_support import APPROVAL_EVIDENCE, one_effect_spec
 
     ingredients = coordinator_on()
     _enable_commands(ingredients, monkeypatch)

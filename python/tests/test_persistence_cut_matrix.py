@@ -155,7 +155,7 @@ def _assert_repaired_to_the_move_pre_state(named) -> None:
     them and left a live blocker in place.
     """
     from atoms.core.recovery import RollbackResult, TransactionState
-    from tests.coordinator_support import BEFORE
+    from tests.fixtures.coordinator.coordinator_support import BEFORE
     from tests.persistence_model import _scratch_survivors
 
     result = named.result
@@ -217,7 +217,7 @@ def test_anchor_only_tuples_repair_by_restoring_the_source(
     second name. Both reach the same pre-state, which is exactly why the starting world
     has to be pinned here.
     """
-    from tests.coordinator_support import BEFORE
+    from tests.fixtures.coordinator.coordinator_support import BEFORE
     from tests.persistence_model import _scratch_survivors
 
     named = cut_matrix.named_cell(scenario, f"anchor-only-{direction}", caught=caught)

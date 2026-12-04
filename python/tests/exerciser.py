@@ -14,8 +14,8 @@ from pathlib import Path
 from atoms.core.effects import CreateDirectory, CreateFileNoClobber, MoveNoClobber, ReplaceFile
 from atoms.core.fingerprint import ABSENT
 from atoms.core.spec import TransactionSpec, build_spec
-from tests.capture_support import AFTER, DictPayloads, digest_of
-from tests.coordinator_support import (
+from tests.fixtures.coordinator.capture_support import AFTER, DictPayloads, digest_of
+from tests.fixtures.coordinator.coordinator_support import (
     BEFORE,
     DIRECTORY_POST,
     POST,
@@ -247,7 +247,7 @@ def setup_clean(entry: Scenario, ingredients, monkeypatch) -> None:
     entry-unit enumeration.
     """
     from atoms.coordinator.commands import register_root
-    from tests.test_coordinator_commands import _enable_commands
+    from tests.coordinator.test_coordinator_commands import _enable_commands
 
     backend, project_root, metadata_root, storage = ingredients
     _enable_commands(ingredients, monkeypatch)

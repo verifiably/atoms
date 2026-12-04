@@ -63,7 +63,7 @@ jobs:
             echo "image $ImageOS $ImageVersion"
             echo "kernel $(uname -r)"
             echo "workspace-fs $(stat -f -c %T .)"
-            git ls-files 'tests/test_*.py'
+            git ls-files ':(glob)tests/**/test_*.py'
           } > "$evidence_dir/module-inventory.txt"
       # pytest's own per-module counts, which the JUnit report must match. Even at -qq
       # pytest appends a warnings summary when collection warns (an import-time

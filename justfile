@@ -34,14 +34,15 @@ tt := "python3 tools/tt"
 # any source edit reselected them and the loop ran 291-506s; without them the whole
 # in-process suite was 106s and a single module's tests took seconds. testmon's
 # tracing also sees only the parent process, so a change to code the children alone
-# run (tests/execute_child.py, tests/coordinator_child.py) selects nothing. Both
-# omissions are deterministic and named here; `just test` runs everything, and on the
+# run (execute_child.py, coordinator_child.py under tests/fixtures/coordinator/)
+# selects nothing. Both omissions are deterministic and named here.
+# `just test` runs everything, and on the
 # certified host it is the certification-tuple suite run (AGENTS.md, Gates).
 xdist := "-n auto --dist worksteal"
 # tt reads per-test durations from the JUnit report in its per-run directory.
 junit := " --junitxml=\"${TT_JUNIT_DIR:?run through tt}/pytest.xml\""
 # -v cancels pytest addopts -q so tt can record the testmon selection header.
-fast_cmd := "cd python && uv run --frozen pytest -v --testmon --ignore=tests/test_coordinator_kill_matrix.py --ignore=tests/test_persistence_cut_matrix.py --ignore=tests/test_exerciser.py " + xdist + junit
+fast_cmd := "cd python && uv run --frozen pytest -v --testmon --ignore=tests/coordinator/test_coordinator_kill_matrix.py --ignore=tests/test_persistence_cut_matrix.py --ignore=tests/test_exerciser.py " + xdist + junit
 test_cmd := "cd python && uv run --frozen pytest " + xdist + junit
 one_cmd := "cd python && uv run --frozen pytest" + junit
 # Hygiene and the code checks (ruff, pyright) both always run. They are kept apart so

@@ -746,7 +746,7 @@ def cut_matrix(ext4_volume, test_storage_profile, monkeypatch):
 def exerciser_child(ext4_volume, test_storage_profile, monkeypatch):
     """Run a whole exerciser scenario -- setup, transaction, projection -- in a child.
 
-    Contract:  whole-cell placement: `tests/execute_child.py` seeds the world, registers
+    Contract:  whole-cell placement: `tests/fixtures/coordinator/execute_child.py` seeds the world, registers
     the root through `exerciser.setup_clean`, runs the transaction (catching exactly the
     injected failure for a `inject_failure` scenario, per erratum 1), and prints the
     canonical durable projection. Nothing about the transaction happens in this process.
@@ -760,8 +760,8 @@ def exerciser_child(ext4_volume, test_storage_profile, monkeypatch):
 
     def run(name: str) -> dict:
         from atoms.fs.linux import LinuxBackend
+        from tests.coordinator.test_coordinator_kill_matrix import _child
         from tests.persistence_model import _enter_lease, durable_projection
-        from tests.test_coordinator_kill_matrix import _child
 
         index = next(counter)
         project = ext4_volume / f"whole-cell-{index}-project"
@@ -797,7 +797,7 @@ def exerciser_child(ext4_volume, test_storage_profile, monkeypatch):
 def exerciser_kill_matrix(ext4_volume, test_storage_profile, monkeypatch):
     """Drive the kill matrix's own SIGKILL contract over an exerciser scenario.
 
-    The rehearsal idiom, unchanged from `tests/test_coordinator_kill_matrix.py`: run the
+    The rehearsal idiom, unchanged from `tests/coordinator/test_coordinator_kill_matrix.py`: run the
     scenario once under the recording backend with the store sequencer counting commits,
     then, for each recorded durability event, kill a fresh child right after it and
     require the surviving world to converge.
@@ -836,8 +836,8 @@ def exerciser_kill_matrix(ext4_volume, test_storage_profile, monkeypatch):
 
     def drive(name: str) -> int:
         from atoms.fs.linux import LinuxBackend
+        from tests.coordinator.test_coordinator_kill_matrix import _assert_terminal, _child, _world
         from tests.exerciser import scenario, setup_clean
-        from tests.test_coordinator_kill_matrix import _assert_terminal, _child, _world
 
         entry = scenario(name)
         effects = len(entry.build_spec().effects)
@@ -911,7 +911,7 @@ def exerciser_kill_matrix(ext4_volume, test_storage_profile, monkeypatch):
 @pytest.fixture(scope="session")
 def rehearsals():
     """The kill matrix's memoized rehearsals (`Rehearsals` in
-    `tests/test_coordinator_kill_matrix.py`): each distinct child configuration is
+    `tests/coordinator/test_coordinator_kill_matrix.py`): each distinct child configuration is
     recorded once per session, and every case that shares it reads the same tuple.
 
     Session-scoped, so it cannot take the function-scoped `ext4_volume` or
@@ -920,7 +920,7 @@ def rehearsals():
     `pytest.MonkeyPatch.context()`. The child is a separate process and never sees the
     parent's patch; it is `register_root` in `_prepare` that needs it.
     """
-    from tests.test_coordinator_kill_matrix import Rehearsals, _child, _prepare, _roots
+    from tests.coordinator.test_coordinator_kill_matrix import Rehearsals, _child, _prepare, _roots
 
     base, reason = ext4_volume_or_skip_reason()
     if base is None:
@@ -966,7 +966,7 @@ def store_binding(request):
 def promoted_blob(opened_store):
     """A store holding one promoted, indexed blob, with its digest and bytes."""
     from atoms.store.blobs import StagedBlob
-    from tests.store_support import APPROVAL_EVIDENCE, digest_of, spec_referencing, stage
+    from tests.fixtures.store.store_support import APPROVAL_EVIDENCE, digest_of, spec_referencing, stage
 
     content = b"the blob's bytes"
     digest = digest_of(content)

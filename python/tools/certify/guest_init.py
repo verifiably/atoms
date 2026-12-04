@@ -787,8 +787,8 @@ def _run_focus(
     masks: FeatureMasks,
     mount_options: str,
 ) -> dict[str, object]:
-    from tests.capture_support import DictPayloads, digest_of, state_of
     from tests.exerciser import scenario, setup_clean
+    from tests.fixtures.coordinator.capture_support import DictPayloads, digest_of, state_of
 
     if workload not in focus.WORKLOADS:
         raise ValueError(f"unknown focus workload {workload!r}")

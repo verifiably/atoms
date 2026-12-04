@@ -25,7 +25,7 @@ QEMU crash-certification harness under `python/tools/certify/`:
 | `python/src/atoms/coordinator/` | Lease wrapper (`lease.py`), project/recovery/creation lease context managers (`root.py`), root lifecycle helpers (`lifecycle.py`), admission (`admission.py`: `admit`), coherent initial-surface capture (`capture.py`), SQLite preparation (`prepare.py`), forward effect execution and rollback (`execute.py`: `apply_effects`), postimage verification and commit finalization (`commit.py`: `verify_prepared_postimages`, `finalize_commit`), crash recovery (`recover.py`: `resolve`, `run_plan`), state transitions (`transitions.py`), and public entry points (`commands.py`). |
 | `python/tools/certify/` | QEMU/KVM `dm-log-writes` power-cut recording, prefix replay harness, self-check suite (`self_check.py`), and canonical JSON evidence writer (`record.py`). |
 | `python/tools/check_doc_links.py` | Markdown relative-link and heading-anchor verifier run by `just check-hygiene` and CI. |
-| `python/tests/` | Pytest suites covering unit, property, subprocess kill-matrix, persistence-cut matrix, exerciser, and certification-record verification. |
+| `python/tests/` | Pytest suites covering unit, property, and integration tests. Coordinator and store suites live in `coordinator/` and `store/`, with their builders and subprocess entry points under `fixtures/`. |
 
 ## Gates and test policy
 
@@ -39,7 +39,7 @@ or run in hosted CI:
 | `just check-hygiene` | Runs `python3 tools/ops-check`, `python3 tools/ops-docs check`, `tasks check`, and `python3 python/tools/check_doc_links.py`. | Always runs (mandatory on every `pre-commit` and `pre-push`). |
 | `just test-one <pytest args>` | Runs `pytest` on focused files, tests, or `-k` expressions (paths relative to `python/`, e.g. `just test-one tests/test_compiler_structure.py`). | Always runs; primary inner-loop verification command. |
 | `just check-code` | Runs `ruff check` and `pyright` inside `python/`. | Always runs (on every `pre-commit` and `pre-push`, and in `just check`). |
-| `just test-fast` | Runs `pytest --testmon` across xdist workers sized by `host-budget run`, excluding the three long subprocess suites (`test_coordinator_kill_matrix.py`, `test_persistence_cut_matrix.py`, `test_exerciser.py`). | Broad target; force with `TT_FORCE=1 just test-fast`. |
+| `just test-fast` | Runs `pytest --testmon` across xdist workers sized by `host-budget run`, excluding the three long subprocess suites (`tests/coordinator/test_coordinator_kill_matrix.py`, `tests/test_persistence_cut_matrix.py`, `tests/test_exerciser.py`). | Broad target; force with `TT_FORCE=1 just test-fast`. |
 | `just test` / `just test-full` | Runs the complete pytest suite across `xdist` workers sized by `host-budget run` (`-n auto --dist worksteal`). | `just test` obeys `.tt.toml`; `just test-full [pytest args]` forces the full suite unconditionally. |
 | `just docs` | Runs `python3 tools/ops-docs write` to regenerate the `ops:identity` and `ops:family` regions in `README.md` and `AGENTS.md` from `identity.toml` and `tools/family.toml`. | Always runs when invoked. |
 
