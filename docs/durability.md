@@ -17,7 +17,7 @@ audited at runtime by `AuditedBackend`) and relies on eight explicit capabilitie
 | `ADVISORY_PROJECT_LOCK` | `ALWAYS_REQUIRED` | Acquires an exclusive advisory lock on `<metadata_root>/lock` that rejects a contending open file description (`EACCES` / `EAGAIN`). | `flock(fd, LOCK_EX \| LOCK_NB)` on `<metadata_root>/lock` (verified at bind time by `_probe_lock` across a second open file description in the same process). |
 | `NOCLOBBER_TRANSFER` | `CreateFileNoClobber`, `DeletePath`, and `MoveNoClobber` | Atomically links or renames a directory entry to a destination leaf only when the destination leaf is absent (`EEXIST` on collision), without overwriting an existing entry. | `renameat2(olddirfd, old, newdirfd, new, RENAME_NOREPLACE)`. |
 | `ATOMIC_EXCHANGE` | `ReplaceFile` and `MoveNoClobber` | Atomically swaps two existing entries in the same directory so neither path is ever observed absent during `ReplaceFile` or `MoveNoClobber` repair. | `renameat2(dirfd, first, dirfd, second, RENAME_EXCHANGE)`. |
-| `IDENTITY_ANCHOR` | `DeletePath(pre=FileState(...))` and `MoveNoClobber` | Materializes a hardlink anchor (`.#~<txid>.<effect_id>.anchor`) to an open regular file descriptor so recovery can verify `(dev, ino)` identity and restore the exact preimage. | `linkat(AT_FDCWD, "/proc/self/fd/<fd>", parent_fd, leaf, AT_SYMLINK_FOLLOW)` verified by inode identity. |
+| `IDENTITY_ANCHOR` | `MoveNoClobber` | Materializes a hardlink anchor (`.#~<txid>.<effect_id>.anchor`) to the source file so recovery can verify `(dev, ino)` identity and restore the exact preimage. | `linkat(2)` relative to the held source parent directory descriptor, followed by coherent file and identity verification. |
 | `SYMLINK_FINGERPRINT` | `DeletePath(pre=SymlinkState(...))` and any spec whose `initial_surface` or `final_surface` includes `SymlinkState` | Reads and creates symbolic links without dereferencing their targets and fingerprints `(target, mode)` coherently. | `readlinkat(2)`, `symlinkat(2)`, and `fstatat(AT_SYMLINK_NOFOLLOW)`. |
 
 In addition to checking `backend.capabilities()`, `LinuxBackend` queries `FS_IOC_GETFLAGS` on
@@ -105,7 +105,7 @@ prefix on fresh ext4 images:
 |---|---|
 | `minimal-create` | Single-file `CreateFileNoClobber` commit and post-commit cleanup. |
 | `minimal-replace` | Single-file `ReplaceFile` atomic exchange (`RENAME_EXCHANGE`), staging swap, and commit. |
-| `minimal-delete` | Single-file `DeletePath` anchor/tombstone transfer and commit. |
+| `minimal-delete` | Single-file `DeletePath` tombstone transfer and commit. |
 | `minimal-move` | Single-file `MoveNoClobber` anchor creation, noclobber transfer, and commit. |
 | `minimal-mkdir` | Single-directory `CreateDirectory` work-directory setup, creation, and commit. |
 | `corpus-write` | Multi-effect transaction combining directory creation and file creation/replacement with ordered dependencies. |

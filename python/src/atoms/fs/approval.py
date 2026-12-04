@@ -38,7 +38,7 @@ from atoms.fs.judgment import (
     require_endpoints_distinct,
 )
 from atoms.fs.lookup import LookupProof, inherited_constraints
-from atoms.fs.resolve import PathResolver, ResolvedPrefix
+from atoms.fs.resolve import EntryKind, PathResolver, PresentFrontier, ResolvedPrefix
 from atoms.fs.topology import (
     ApprovedDirectory,
     ApprovedExistingDirectory,
@@ -396,10 +396,22 @@ def _approve(
     filesystem_type = evidence.configuration.filesystem_type
 
     # Phase B: resolution, the only I/O.
-    prefixes: dict[str, ResolvedPrefix] = {
-        timeline.path: resolver.resolve(timeline.path)
-        for timeline in sorted(compiled.timelines, key=lambda item: item.path)
-    }
+    prefixes: dict[str, ResolvedPrefix] = {}
+    for timeline in sorted(compiled.timelines, key=lambda item: item.path):
+        prefix = resolver.resolve(timeline.path)
+        frontier = prefix.frontier
+        if (
+            recovery_evidence is None
+            and not prefix.remainder
+            and isinstance(frontier, PresentFrontier)
+            and frontier.kind is EntryKind.REGULAR_FILE
+            and frontier.link_count > 1
+        ):
+            raise ProjectApprovalRefused(
+                f"{timeline.path!r} is a regular file with multiple links "
+                f"({frontier.link_count})"
+            )
+        prefixes[timeline.path] = prefix
     work_base: ApprovedWorkBase | None = None
     work_constraints = None
     if any(isinstance(effect, CreateDirectory) for effect in compiled.spec.effects):

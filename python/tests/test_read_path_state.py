@@ -48,14 +48,18 @@ def _write_payload(project_root: str) -> None:
     (directory / "f.bin").chmod(0o640)
 
 
+@pytest.mark.parametrize("hardlinked", [False, True])
 def test_read_path_state_observes_a_file_on_a_writable_root(
-    coordinator_on, monkeypatch
+    coordinator_on, monkeypatch, hardlinked
 ) -> None:
     ingredients = coordinator_on()
     _enable_commands(ingredients, monkeypatch)
     backend, project_root, metadata_root, storage = ingredients
     _register(ingredients, b"root", ())
     _write_payload(project_root)
+    if hardlinked:
+        root = Path(project_root)
+        (root / "alias").hardlink_to(root / "d/f.bin")
 
     result = read_path_state(backend, project_root, metadata_root, storage, "d/f.bin")
 

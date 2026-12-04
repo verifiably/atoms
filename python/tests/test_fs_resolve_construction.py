@@ -255,7 +255,7 @@ def test_identity_ignores_declared_spelling():
             ),
             "identity",
         ),
-        (PresentFrontier(FilesystemIdentity(1, 2), EntryKind.DIRECTORY), "kind"),
+        (PresentFrontier(FilesystemIdentity(1, 2), EntryKind.DIRECTORY, 2), "kind"),
         (
             ResolvedHop(
                 "a",

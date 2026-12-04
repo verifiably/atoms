@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import pytest
 
 from atoms.core.capabilities import Capability
 from atoms.core.compiler import CompiledSpec
-from atoms.core.effects import CreateDirectory, CreateFileNoClobber
+from atoms.core.effects import CreateDirectory, CreateFileNoClobber, DeletePath
 from atoms.core.errors import (
     CapabilityUnavailable,
     PreconditionRefused,
@@ -24,6 +25,20 @@ from tests.fs_support import compiled_for, file_state
 WITHHELD = frozenset({Capability.DURABLE_PUBLISH})
 """DURABLE_PUBLISH is in ALWAYS_REQUIRED, so withholding it makes every specification's
 required set unsatisfiable — no effect variant has to be chosen to arm the refusal."""
+
+
+def test_fresh_approval_refuses_a_declared_file_with_multiple_links(
+    approval_context, ext4_project_root
+):
+    target = ext4_project_root / "leaf"
+    target.write_bytes(b"preimage")
+    compiled = compiled_for(DeletePath("e1", "leaf", file_state()))
+
+    with approval_context() as (context, _binding):
+        approve_for_project(compiled, context)
+        os.link(target, ext4_project_root / "alias")
+        with pytest.raises(ProjectApprovalRefused, match="leaf.*multiple links"):
+            approve_for_project(compiled, context)
 
 
 class _FakeBinding:

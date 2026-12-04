@@ -30,10 +30,10 @@ from tests.fs_support import (
 )
 
 BLOCKING_FILE = PresentFrontier(
-    identity=FilesystemIdentity(device=41, inode=77), kind=EntryKind.REGULAR_FILE
+    identity=FilesystemIdentity(device=41, inode=77), kind=EntryKind.REGULAR_FILE, link_count=1
 )
 BLOCKING_SYMLINK = PresentFrontier(
-    identity=FilesystemIdentity(device=41, inode=88), kind=EntryKind.SYMLINK
+    identity=FilesystemIdentity(device=41, inode=88), kind=EntryKind.SYMLINK, link_count=1
 )
 
 
@@ -254,7 +254,7 @@ def test_an_other_ancestor_is_refused_whatever_the_timeline_says():
         CreateFileNoClobber("e1", "p/q", file_state()),
     )
     blocked = PresentFrontier(
-        identity=FilesystemIdentity(device=41, inode=77), kind=EntryKind.OTHER
+        identity=FilesystemIdentity(device=41, inode=77), kind=EntryKind.OTHER, link_count=1
     )
     prefixes = {
         "p": resolved_prefix("p", existing_depth=0, frontier=blocked),
@@ -275,7 +275,7 @@ def test_a_directory_frontier_with_a_remainder_is_a_protocol_error():
         "p/q",
         existing_depth=0,
         frontier=PresentFrontier(
-            identity=FilesystemIdentity(device=41, inode=77), kind=EntryKind.DIRECTORY
+            identity=FilesystemIdentity(device=41, inode=77), kind=EntryKind.DIRECTORY, link_count=2
         ),
     )
     prefixes = {"p/q": blocked}

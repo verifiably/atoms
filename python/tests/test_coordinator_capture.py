@@ -7,8 +7,10 @@ import os
 
 import pytest
 
+from atoms.core.effects import DeletePath
 from atoms.core.errors import PreconditionRefused, ProtocolError
-from atoms.core.fingerprint import SymlinkState
+from atoms.core.fingerprint import ABSENT, SymlinkState
+from atoms.core.spec import build_spec
 from atoms.store.blobs import digest_to_leaf
 from tests.capture_support import (
     AFTER,
@@ -119,6 +121,24 @@ def test_a_regular_file_blocker_matching_its_declared_state_justifies_absence(le
             }
 
 
+def test_capture_refuses_a_multiply_linked_file_that_stops_traversal(leased):
+    from atoms.coordinator.capture import capture_initial_surface
+    from atoms.coordinator.prepare import open_workspace
+
+    with leased() as lease:
+        write_project_file(lease, "p", BEFORE)
+        approved = approved_blocked(lease, state_of(BEFORE))
+        root_fd = lease._binding.project_root_fd
+        os.link("p", "alias", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        with open_workspace(lease, approved) as workspace:
+            with (
+                pytest.raises(PreconditionRefused, match="p.*multiple links"),
+                capture_initial_surface(lease, approved, workspace, payloads_for_replace()),
+            ):
+                pass
+            assert os.listdir(workspace.staging_fd) == []
+
+
 def test_a_drifted_regular_file_blocker_refuses(leased):
     from atoms.coordinator.capture import capture_initial_surface
     from atoms.coordinator.prepare import open_workspace
@@ -217,6 +237,37 @@ def test_a_preimage_is_staged_under_its_digest_leaf(leased):
             assert digest_to_leaf(digest_of(BEFORE)) in names
             assert digest_to_leaf(digest_of(AFTER)) in names
             assert set(os.listdir(workspace.staging_fd)) == names
+
+
+@pytest.mark.parametrize("linked_path", ["first", "second"])
+def test_capture_refuses_a_multiply_linked_preimage_even_if_its_digest_is_staged(
+    leased, linked_path
+):
+    from atoms.coordinator.admission import admit
+    from atoms.coordinator.capture import capture_initial_surface
+    from atoms.coordinator.prepare import open_workspace
+    from atoms.core.compiler import compile_spec
+
+    pre = state_of(BEFORE)
+    spec = build_spec(
+        consumer_tag="test",
+        intent_digest=digest_of(b"delete two files"),
+        initial_surface={"first": pre, "second": pre},
+        final_surface={"first": ABSENT, "second": ABSENT},
+        effects=[DeletePath("e1", "first", pre), DeletePath("e2", "second", pre)],
+    )
+    with leased() as lease:
+        write_project_file(lease, "first", BEFORE)
+        write_project_file(lease, "second", BEFORE)
+        approved = admit(lease, compile_spec(spec))
+        root_fd = lease._binding.project_root_fd
+        os.link(linked_path, "alias", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        with (
+            open_workspace(lease, approved) as workspace,
+            pytest.raises(PreconditionRefused, match=f"{linked_path}.*multiple links"),
+            capture_initial_surface(lease, approved, workspace, DictPayloads({})),
+        ):
+            pass
 
 
 def test_a_drifted_preimage_refuses(leased):

@@ -788,6 +788,7 @@ def prefixes_for(compiled: CompiledSpec) -> dict[str, ResolvedPrefix]:
                     device=41, inode=_synthetic_inode(timeline.path)
                 ),
                 kind=EntryKind.DIRECTORY,
+                link_count=2,
             )
         table[timeline.path] = resolved_prefix(
             timeline.path, existing_depth=depth, frontier=frontier

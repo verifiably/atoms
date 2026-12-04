@@ -70,6 +70,10 @@ def translated_lookup(context: str) -> Iterator[None]:
         raise
 
 
+class _MultiplyLinkedFile(PreconditionRefused):
+    """The opened file had multiple links during initial-surface capture."""
+
+
 class Observation:
     """One pass, one token universe, one pinned descriptor per observed identity.
 
@@ -83,10 +87,11 @@ class Observation:
     that moment -- or closed on the way out. There is no path on which one is neither.
     """
 
-    __slots__ = ("_backend", "_closed", "_pins", "_tokens")
+    __slots__ = ("_backend", "_closed", "_pins", "_require_single_link", "_tokens")
 
-    def __init__(self, backend: Backend) -> None:
+    def __init__(self, backend: Backend, *, require_single_link: bool = False) -> None:
         self._backend = backend
+        self._require_single_link = require_single_link
         self._tokens: dict[tuple[int, int], EntryIdentity] = {}
         self._pins: dict[EntryIdentity, int] = {}
         self._closed = False
@@ -129,6 +134,8 @@ class Observation:
             if stat.S_ISREG(info.st_mode):
                 return self._observe_file(parent_fd, leaf, sink_fd)
             return ObservedUnrecognized(st_mode=info.st_mode)
+        except _MultiplyLinkedFile:
+            raise
         except PreconditionRefused:
             return ObservedContended()
         except OSError as caught:
@@ -196,6 +203,10 @@ class Observation:
             stat.S_ISREG,
             "a regular file",
         )
+        if self._require_single_link and info.st_nlink > 1:
+            raise _MultiplyLinkedFile(
+                f"{leaf!r} is a regular file with multiple links ({info.st_nlink})"
+            )
         # Stream from the PINNED descriptor: one descriptor per identity, and any
         # failure below leaves it owned by the pass rather than orphaned.
         pinned = self._pins[identity]

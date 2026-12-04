@@ -226,6 +226,7 @@ def test_a_replaced_directory_between_resolutions_is_refused():
         PresentFrontier(
             identity=FilesystemIdentity(device=41, inode=999_999),
             kind=EntryKind.REGULAR_FILE,
+            link_count=1,
         ),
     ],
     ids=["absent", "blocking-file"],
@@ -259,6 +260,7 @@ def test_a_live_created_parent_is_still_planned():
         frontier=PresentFrontier(
             identity=descendant.hops[0].facts.identity,
             kind=EntryKind.DIRECTORY,
+            link_count=2,
         ),
     )
     resolved = build_topology(

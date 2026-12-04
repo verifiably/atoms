@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -14,9 +15,13 @@ from atoms.coordinator.capture import capture_initial_surface
 from atoms.coordinator.prepare import open_workspace, prepare_transaction
 from atoms.coordinator.recover import _registration_entry
 from atoms.core.compiler import compile_spec
+from atoms.core.effects import MoveNoClobber
+from atoms.core.fingerprint import ABSENT
 from atoms.core.recovery import JournalState, TransactionState
+from atoms.core.scratch import scratch_leaf
+from atoms.core.spec import build_spec
 from atoms.fs.audit import AuditedBackend
-from tests.capture_support import DictPayloads, digest_of
+from tests.capture_support import DictPayloads, digest_of, state_of, write_project_file
 from tests.coordinator_support import (
     AFTER,
     admission_for,
@@ -87,6 +92,51 @@ def test_prepared_transaction_rolls_back_settles_and_detaches_on_reentry(
         assert record is not None
         assert record.state is TransactionState.ROLLED_BACK
         assert record.settlement_digest is not None
+
+
+def test_recovery_rolls_back_a_move_interrupted_with_a_live_anchor(
+    coordinator_on, leased
+) -> None:
+    ingredients = coordinator_on()
+    backend, project_root, _, _ = ingredients
+    target = Path(project_root) / "file"
+    pre = state_of(b"preimage")
+    spec = build_spec(
+        consumer_tag="test",
+        intent_digest=digest_of(b"move file"),
+        initial_surface={"file": pre, "destination": ABSENT},
+        final_surface={"file": ABSENT, "destination": pre},
+        effects=[MoveNoClobber("move", "file", "destination", pre)],
+    )
+    with leased(ingredients) as lease:
+        write_project_file(lease, "file", b"preimage")
+        approved = admit(lease, compile_spec(spec))
+        with open_workspace(lease, approved) as workspace, capture_initial_surface(
+            lease, approved, workspace, DictPayloads({})
+        ) as captured:
+            prepare_transaction(lease, approved, workspace, captured.manifest)
+        _register(lease, approved)
+        txid = approved.txid
+        with lease._store.transaction() as txn:
+            txn.set_transaction_state(txid, TransactionState.APPLYING)
+            txn.set_journal_state(txid, "move", JournalState.STARTED)
+        root_fd = lease._binding.project_root_fd
+        anchor_leaf = scratch_leaf(txid, "move", "anchor")
+        backend.link_anchor(root_fd, "file", root_fd, anchor_leaf)
+        original = target.stat()
+        assert original.st_nlink == 2
+
+    with leased(ingredients) as lease:
+        assert lease._store.read_active() is None
+        record = lease._store.read_record(txid)
+        assert record is not None
+        assert record.state is TransactionState.ROLLED_BACK
+        assert record.settlement_digest is not None
+        assert target.read_bytes() == b"preimage"
+        assert target.stat().st_ino == original.st_ino
+        assert target.stat().st_nlink == 1
+        assert not (target.parent / anchor_leaf).exists()
+        assert not (target.parent / "destination").exists()
 
 
 def test_recovery_resumes_descent_through_a_created_planned_directory(

@@ -120,6 +120,7 @@ class AbsentFrontier:
 class PresentFrontier:
     identity: FilesystemIdentity
     kind: EntryKind
+    link_count: int
 
 
 Frontier = AbsentFrontier | PresentFrontier
@@ -427,7 +428,7 @@ class PathResolver:
         return cached
 
     def _observe(self, parent_fd: int, name: str, rel_path: str) -> Frontier:
-        """Observe one entry coherently: kind, identity, and mount membership.
+        """Observe one entry coherently: kind, identity, link count, and mount membership.
 
         O_PATH | O_NOFOLLOW returns the entry itself rather than following a symlink,
         and fdinfo answers for the same descriptor that fstat did — lstat could not
@@ -465,7 +466,7 @@ class PathResolver:
                 )
         finally:
             close_all(backend, (fd,))
-        return PresentFrontier(identity, _entry_kind(info.st_mode))
+        return PresentFrontier(identity, _entry_kind(info.st_mode), info.st_nlink)
 
 
 def _open_project_relative(

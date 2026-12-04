@@ -53,9 +53,13 @@ A path's observed or declared state is represented by `PathState` (`atoms.core.f
 | `DirectoryState` | `mode: int` (JSON `"type": "directory"`) | Directory (`S_IFDIR`) with permission bits `0 <= mode <= 0o7777`. |
 | `SymlinkState` | `target: str`, `mode: int` (JSON `"type": "symlink"`) | Symbolic link (`S_IFLNK`) with non-empty, NUL-free `target` string and `0 <= mode <= 0o7777`. |
 
-Special files (FIFOs, sockets, block or character devices) and hardlinked regular files
-(`st_nlink > 1`) have no `PathState` representation and are refused during path capture and
-project approval (`ProjectApprovalRefused` or `PreconditionRefused`).
+Special files (FIFOs, sockets, block or character devices) have no `PathState` representation.
+`FileState` records a regular file's fingerprint without its link count or inode topology.
+Fresh transaction approval refuses a declared path to a regular file with `st_nlink > 1`
+with `ProjectApprovalRefused`. Initial-surface capture checks independently and raises
+`PreconditionRefused` if it encounters such a file. `read_path_state` can report the
+fingerprint of a multiply linked file. Recovery can observe and settle engine-created
+hardlink anchors for an existing transaction.
 
 ## Effects and transaction specs
 
@@ -67,7 +71,7 @@ each identified by an `effect_id` matching `SAFE_IDENTIFIER = ^[A-Za-z0-9_-]{1,6
 |---|---|---|---|
 | `ReplaceFile` (`"replace_file"`) | `effect_id: str`, `path: str`, `pre: FileState`, `post: FileState` | `path: pre` -> `path: post` | `ScratchRole.STAGING` (`.#~<txid>.<effect_id>.staging`, swapped with `path` via `RENAME_EXCHANGE`) |
 | `CreateFileNoClobber` (`"create_file_no_clobber"`) | `effect_id: str`, `path: str`, `post: FileState` | `path: ABSENT` -> `path: post` | `ScratchRole.STAGING` (`.#~<txid>.<effect_id>.staging`) |
-| `DeletePath` (`"delete_path"`) | `effect_id: str`, `path: str`, `pre: FileState \| SymlinkState` | `path: pre` -> `path: ABSENT` | `ScratchRole.ANCHOR` when `pre` is `FileState`; `ScratchRole.TOMBSTONE` when `pre` is `SymlinkState` |
+| `DeletePath` (`"delete_path"`) | `effect_id: str`, `path: str`, `pre: FileState \| SymlinkState` | `path: pre` -> `path: ABSENT` | `ScratchRole.TOMBSTONE` (`.#~<txid>.<effect_id>.tombstone`) |
 | `MoveNoClobber` (`"move_no_clobber"`) | `effect_id: str`, `source: str`, `destination: str`, `source_pre: FileState` | `source: source_pre`, `destination: ABSENT` -> `source: ABSENT`, `destination: source_pre` (regular files only, `source != destination`) | `ScratchRole.ANCHOR` in the `source` parent directory |
 | `CreateDirectory` (`"create_directory"`) | `effect_id: str`, `path: str`, `post: DirectoryState` | `path: ABSENT` -> `path: post` | `ScratchRole.WORK` (`work/<txid>/.#~<txid>.<effect_id>.work` for rollback rename) |
 

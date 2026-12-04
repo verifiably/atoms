@@ -112,7 +112,7 @@ def capture_initial_surface(
     manifest: list[StagedBlob] = []
     table: DescriptorTable | None = None
     try:
-        with Observation(backend) as observation:
+        with Observation(backend, require_single_link=True) as observation:
             table = _build_descriptor_table(lease, approved, workspace, observation)
             _verify_stops(table, approved)
             manifest.extend(
