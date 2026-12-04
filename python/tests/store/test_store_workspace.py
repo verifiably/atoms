@@ -229,6 +229,39 @@ def test_workspace_creation_cleans_up_if_reading_its_identity_fails(opened_store
     assert opened_store.list_workspaces() == ()
 
 
+def test_workspace_creation_reports_cleanup_failure_on_the_original_error(
+    opened_store, store_binding, monkeypatch
+):
+    backend = store_binding.backend
+    with child_dir(store_binding.metadata_root_fd, "staging") as staging_fd:
+        staging = os.fstat(staging_fd)
+    flush = backend.flush_directory
+    rmdir = backend.rmdir_child
+    failure = OSError(errno.EIO, "acquisition flush failed")
+    cleanup_error = OSError(errno.EACCES, "cleanup rmdir failed")
+
+    def fail_staging_flush(fd):
+        if os.path.samestat(staging, os.fstat(fd)):
+            raise failure
+        flush(fd)
+
+    def fail_staging_rmdir(fd, name):
+        if os.path.samestat(staging, os.fstat(fd)):
+            raise cleanup_error
+        rmdir(fd, name)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(backend, "flush_directory", fail_staging_flush)
+        patched.setattr(backend, "rmdir_child", fail_staging_rmdir)
+        with pytest.raises(OSError) as caught:
+            opened_store.create_workspace("tx1")
+
+    assert caught.value is failure
+    assert any(repr(cleanup_error) in note for note in caught.value.__notes__)
+    with child_dir(store_binding.metadata_root_fd, "work") as work_fd:
+        assert "tx1" not in os.listdir(work_fd)
+
+
 def test_creation_refuses_when_either_directory_exists(opened_store):
     opened_store.create_workspace("tx1").close()
     with pytest.raises(ProtocolError) as caught:

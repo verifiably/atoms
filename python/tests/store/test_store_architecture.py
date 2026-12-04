@@ -6,6 +6,7 @@ import ast
 import re
 from importlib.util import resolve_name
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -223,9 +224,51 @@ def test_no_raw_fsync_appears_in_the_package(path):
     ), f"{path.name} calls os.fsync or os.fdatasync directly or through an alias"
 
 
+def _workspace_cleanup_note_handlers(tree: ast.Module) -> set[ast.ExceptHandler]:
+    owners = _handler_owners(tree)
+    during_reraise = {
+        node
+        for primary, owner in owners.items()
+        if owner in {"_open_both", "create_workspace"}
+        and isinstance(primary.type, ast.Name)
+        and primary.type.id == "BaseException"
+        and primary.name == "failure"
+        and _handler_always_reraises(primary)
+        for node in handler_nodes(primary)
+    }
+    handlers: set[ast.ExceptHandler] = set()
+    for handler, owner in owners.items():
+        # The directory cleanup helper receives the primary failure from create_workspace.
+        if handler not in during_reraise and owner != "_discard_created_directories":
+            continue
+        match handler.body:
+            case [
+                ast.Expr(
+                    value=ast.Call(
+                        func=ast.Attribute(value=ast.Name(id="failure"), attr="add_note"),
+                        args=[
+                            ast.JoinedStr(
+                                values=[
+                                    *_,
+                                    ast.FormattedValue(value=ast.Name(id=noted), conversion=conversion),
+                                ]
+                            )
+                        ],
+                        keywords=[],
+                    )
+                )
+            ] if noted == handler.name and conversion == ord("r"):
+                handlers.add(handler)
+    return handlers
+
+
 @pytest.mark.parametrize("path", SOURCES, ids=lambda path: path.name)
 def test_no_blanket_oserror_handler(path):
-    for node in ast.walk(_tree(path)):
+    tree = _tree(path)
+    cleanup_handlers = (
+        _workspace_cleanup_note_handlers(tree) if path.name == "workspace.py" else set()
+    )
+    for node in ast.walk(tree):
         if not isinstance(node, ast.ExceptHandler):
             continue
         caught = node.type
@@ -234,12 +277,12 @@ def test_no_blanket_oserror_handler(path):
         names = [caught] if not isinstance(caught, ast.Tuple) else list(caught.elts)
         for name in names:
             label = name.id if isinstance(name, ast.Name) else getattr(name, "attr", "")
-            if label == "OSError":
+            if label == "OSError" and node not in cleanup_handlers:
                 assert oserror_handler_discriminates(node) and any(
                     isinstance(inner, ast.Raise) and inner.exc is None
                     for inner in handler_nodes(node)
                 ), (
-                    f"{path.name} catches OSError without discriminating on errno"
+                    f"{path.name}:{node.lineno} catches OSError without discriminating on errno"
                 )
 
 
@@ -1687,6 +1730,40 @@ def test_oserror_guard_rejects_message_laundering(
         },
     )["hostile"]
     with pytest.raises(AssertionError):
+        test_no_blanket_oserror_handler(path)
+
+
+@pytest.mark.parametrize(
+    ("function", "cleanup_body", "primary_exit"),
+    [
+        ("create_workspace", "pass", "raise"),
+        ("create_workspace", "failure.add_note('cleanup failed')", "raise"),
+        ("create_workspace", "cleanup.add_note(f'cleanup failed: {cleanup!r}')", "raise"),
+        ("create_workspace", "failure.add_note(f'cleanup failed: {cleanup!r}')", "return"),
+        ("unrelated", "failure.add_note(f'cleanup failed: {cleanup!r}')", "raise"),
+    ],
+    ids=["silent", "generic-note", "wrong-error", "primary-swallowed", "other-operation"],
+)
+def test_oserror_guard_rejects_unreported_workspace_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    function: str,
+    cleanup_body: str,
+    primary_exit: str,
+):
+    source = dedent(f"""\
+        def {function}():
+            try:
+                acquire()
+            except BaseException as failure:
+                try:
+                    close()
+                except OSError as cleanup:
+                    {cleanup_body}
+                {primary_exit}
+        """)
+    path = _plant_store_package(tmp_path, monkeypatch, {"workspace": source})["workspace"]
+    with pytest.raises(AssertionError, match="catches OSError"):
         test_no_blanket_oserror_handler(path)
 
 
