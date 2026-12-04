@@ -250,14 +250,18 @@ def _workspace_cleanup_note_handlers(tree: ast.Module) -> set[ast.ExceptHandler]
                             ast.JoinedStr(
                                 values=[
                                     *_,
-                                    ast.FormattedValue(value=ast.Name(id=noted), conversion=conversion),
+                                    ast.FormattedValue(
+                                        value=ast.Name(id=noted),
+                                        conversion=conversion,
+                                        format_spec=None,
+                                    ),
                                 ]
                             )
                         ],
                         keywords=[],
                     )
                 )
-            ] if noted == handler.name and conversion == ord("r"):
+            ] if noted == handler.name and noted != "failure" and conversion == ord("r"):
                 handlers.add(handler)
     return handlers
 
@@ -1734,20 +1738,26 @@ def test_oserror_guard_rejects_message_laundering(
 
 
 @pytest.mark.parametrize(
-    ("function", "cleanup_body", "primary_exit"),
+    ("function", "binding", "cleanup_body", "primary_exit"),
     [
-        ("create_workspace", "pass", "raise"),
-        ("create_workspace", "failure.add_note('cleanup failed')", "raise"),
-        ("create_workspace", "cleanup.add_note(f'cleanup failed: {cleanup!r}')", "raise"),
-        ("create_workspace", "failure.add_note(f'cleanup failed: {cleanup!r}')", "return"),
-        ("unrelated", "failure.add_note(f'cleanup failed: {cleanup!r}')", "raise"),
+        ("create_workspace", "cleanup", "pass", "raise"),
+        ("create_workspace", "cleanup", "failure.add_note('cleanup failed')", "raise"),
+        ("create_workspace", "cleanup", "cleanup.add_note(f'cleanup failed: {cleanup!r}')", "raise"),
+        ("create_workspace", "cleanup", "failure.add_note(f'cleanup failed: {cleanup!r}')", "return"),
+        ("unrelated", "cleanup", "failure.add_note(f'cleanup failed: {cleanup!r}')", "raise"),
+        ("create_workspace", "failure", "failure.add_note(f'cleanup failed: {failure!r}')", "raise"),
+        ("create_workspace", "cleanup", "failure.add_note(f'cleanup failed: {cleanup!r:.0}')", "raise"),
     ],
-    ids=["silent", "generic-note", "wrong-error", "primary-swallowed", "other-operation"],
+    ids=[
+        "silent", "generic-note", "wrong-error", "primary-swallowed", "other-operation",
+        "shadowed-primary", "truncated-note",
+    ],
 )
 def test_oserror_guard_rejects_unreported_workspace_errors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     function: str,
+    binding: str,
     cleanup_body: str,
     primary_exit: str,
 ):
@@ -1758,7 +1768,7 @@ def test_oserror_guard_rejects_unreported_workspace_errors(
             except BaseException as failure:
                 try:
                     close()
-                except OSError as cleanup:
+                except OSError as {binding}:
                     {cleanup_body}
                 {primary_exit}
         """)
