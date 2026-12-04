@@ -216,13 +216,7 @@ def bind_project_volume(
 
         reclaim_probe_survivors(lock)
 
-        matched = allowlist.match(configuration, storage)
-        if matched is None:
-            raise CapabilityUnavailable(
-                "volume configuration is not on the supplied durability allowlist: "
-                f"{configuration.filesystem_type} {configuration.barrier_options} "
-                f"profile={storage.profile_id!r}"
-            )
+        matched = allowlist.require_match(configuration, storage)
 
         retained = ensure_metadata_layout(lock)
         try:

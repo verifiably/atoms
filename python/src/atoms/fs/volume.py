@@ -93,6 +93,31 @@ class DurabilityAllowlist:
                 return entry
         return None
 
+    def require_match(
+        self, configuration: VolumeConfiguration, storage: StorageProfile
+    ) -> AllowlistEntry:
+        """Return the matching certification or explain the refusal."""
+        matched = self.match(configuration, storage)
+        if matched is not None:
+            return matched
+
+        certified = sorted(
+            f"  {entry.certification_ref!r}: {entry.configuration!r}, {entry.storage!r}"
+            for entry in self.entries
+        )
+        certified_tuples = "\n".join(certified) if certified else "  (empty allowlist)"
+        raise CapabilityUnavailable(
+            "volume configuration is not on the supplied durability allowlist\n"
+            f"Observed configuration: {configuration!r}\n"
+            f"Declared storage profile: {storage!r}\n"
+            f"Certified tuples and evidence references:\n{certified_tuples}\n"
+            "Use a configuration already covered by the supplied crash-certified "
+            "allowlist, or obtain and review crash-certification evidence for the "
+            "observed tuple. For the bundled allowlist, see "
+            "docs/development.md#crash-certification-and-recertification "
+            "and docs/certification/README.md in the atoms records repository."
+        )
+
 
 CERTIFIED_ALLOWLIST = DurabilityAllowlist(
     entries=frozenset(

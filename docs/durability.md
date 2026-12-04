@@ -27,22 +27,21 @@ paths or `.#~` scratch leaves.
 
 ## Volume binding and allowlist
 
-When `bind_project_volume` (`atoms.fs.binding`) binds `(project_root, metadata_root)`, it runs
-`probe_backend` and `certify_volume` (`atoms.fs.probe`) to inspect the live kernel and mount
-configuration for both roots and construct a `VolumeConfiguration` (`atoms.fs.volume`):
+When `bind_project_volume` (`atoms.fs.binding`) binds `(project_root, metadata_root)`, it
+resolves the live kernel and mount configuration, reclaims attributable probe debris, then
+checks the allowlist before creating the probe layout and running durability probes.
 
-- Both `project_root` and `metadata_root` must reside on the same mounted filesystem (`st_dev`
-  equality) and match a certified allowlist entry under the caller's declared `StorageProfile`.
-- `VolumeConfiguration` captures six fields from the host and `/proc/self/mountinfo` +
-  `/sys/fs/ext4/<dev>/`:
+- Both `project_root` and `metadata_root` must have the same mount ID and `st_dev`. Their
+  volume must match a certified allowlist entry under the caller's declared `StorageProfile`.
+- `VolumeConfiguration` captures six fields from the backend, kernel, and mounted filesystem:
   - `backend_id`: `"linux"`
   - `backend_revision`: `"linux-4"` (`LINUX_BACKEND_REVISION` in `atoms.fs.platform`)
   - `kernel_identifier`: `os.uname().release` (for example, `"7.2.2-arch1-1"`)
   - `filesystem_type`: `"ext4"`
-  - `barrier_options`: sorted tuple of mount durability options
-    (`("async", "barrier=1", "commit=5", "data=ordered")`)
-  - `durability_features`: sorted tuple of ext4 superblock feature bitmasks
-    (`("compat=0x3c", "incompat=0x246", "ro_compat=0x46b")`)
+  - `barrier_options`: sorted tuple of durability options from `/proc/self/mountinfo`, including
+    normalized defaults for omitted options (`("async", "barrier=1", "commit=5", "data=ordered")`)
+  - `durability_features`: tuple of ext4 superblock feature bitmasks read with
+    `EXT4_IOC_GET_TUNE_SB_PARAM` on the held directory descriptor (`("compat=0x3c", "incompat=0x246", "ro_compat=0x46b")`)
 - `StorageProfile` (`atoms.fs.volume`) declares the underlying block-device contract. The
   production profile has `profile_id = "flush-honoring-disk.v1"` and contract
   `"completed FLUSH makes all previously completed writes durable; a completed FUA write is durable at completion"`.
@@ -50,9 +49,12 @@ configuration for both roots and construct a `VolumeConfiguration` (`atoms.fs.vo
   `(VolumeConfiguration, StorageProfile)` tuple with its `certification_ref`, the record's path
   in the records repository (`docs/certification/<date>-ext4-linux-<kernel>.json`, or
   `docs/certification/<feature>/<date>-ext4-linux-<kernel>.json`, a subdirectory named for what
-  sets the configuration apart, when another record has the same basename). Each entry matches exactly: any mismatch on kernel release, filesystem type,
-  mount barrier options, ext4 feature masks, or storage profile against every entry raises
-  `CapabilityUnavailable` before the coordinator opens `atoms.db` or mutates `project_root`. Two
+  sets the configuration apart, when another record has the same basename). Every configuration field and the storage profile
+  must match one entry. Matching `findmnt` output alone cannot establish a match. Binding and
+  lifecycle verification raise `CapabilityUnavailable` before the coordinator opens `atoms.db`
+  or mutates `project_root`. The refusal lists the observed configuration, declared profile,
+  and certified tuples with their evidence references. To obtain evidence for a new tuple,
+  follow the [recertification procedure](development.md#crash-certification-and-recertification). Two
   entries are certified, both on Linux `7.3.6-arch1-1` ext4 over `flush-honoring-disk.v1`:
   `incompat=0x246` and `incompat=0x2c6` (the latter with `64bit`), each with its own record.
 

@@ -45,6 +45,7 @@ from atoms.core.scratch import CHAIN_LEAF, ROOT_CLAIM_LEAF
 from atoms.fs.backend import Backend
 from atoms.fs.lock import HeldProjectLock, establish_root
 from atoms.fs.volume import (
+    DurabilityAllowlist,
     StorageProfile,
     build_configuration,
     kernel_identifier,
@@ -657,20 +658,14 @@ def _classify_connection(
 
 
 def _verify_volume(
-    metadata_root_fd: int, storage: StorageProfile, allowlist: object
+    metadata_root_fd: int, storage: StorageProfile, allowlist: DurabilityAllowlist
 ) -> None:
     """Read-only volume verification: the resolved tuple must be certified."""
     entry = resolve_mount_entry(metadata_root_fd, read_mountinfo())
     configuration = build_configuration(
         entry, kernel_identifier(), directory_fd=metadata_root_fd
     )
-    matched = allowlist.match(configuration, storage)  # type: ignore[attr-defined]
-    if matched is None:
-        raise CapabilityUnavailable(
-            "volume configuration is not on the supplied durability allowlist: "
-            f"{configuration.filesystem_type} {configuration.barrier_options} "
-            f"profile={storage.profile_id!r}"
-        )
+    allowlist.require_match(configuration, storage)
 
 
 def _database_stat(metadata_root_fd: int) -> os.stat_result | None:
@@ -691,7 +686,7 @@ def classify_carrier_under_lock(
     lock: HeldProjectLock,
     root_path: str | None,
     storage: StorageProfile,
-    allowlist: object,
+    allowlist: DurabilityAllowlist,
 ) -> CarrierView:
     """Classify under an already-held metadata lock, with reads alone.
 
@@ -714,7 +709,7 @@ def read_state(
     root: str,
     metadata_root: str,
     storage: StorageProfile,
-    allowlist: object,
+    allowlist: DurabilityAllowlist,
 ) -> CarrierView:
     """The full standalone query behind `read_lifecycle_state`.
 
