@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -28,7 +29,8 @@ from atoms.coordinator.commands import (
     append_intent,
     read_lifecycle_state,
 )
-from atoms.core.errors import PreconditionRefused
+from atoms.core.errors import CapabilityUnavailable, PreconditionRefused
+from atoms.fs.volume import DurabilityAllowlist
 from tests.capture_support import state_of
 from tests.test_coordinator_commands import _enable_commands, _register
 
@@ -237,6 +239,46 @@ def test_read_only_lifecycle_open_cannot_write_sqlite_or_sidecars(
     assert _read_state(ingredients) is LifecycleState.WRITABLE
     after = _metadata_entries(metadata_root)
     assert after == before
+
+
+@pytest.mark.parametrize(
+    "different_field, value",
+    [
+        ("kernel_identifier", "other-kernel"),
+        ("backend_revision", "other-backend"),
+        ("durability_features", ("incompat=0xdead",)),
+    ],
+)
+def test_lifecycle_refusal_lists_observed_and_certified_tuples(
+    coordinator_on, monkeypatch, different_field, value
+) -> None:
+    from atoms.coordinator import root
+
+    ingredients = coordinator_on()
+    _enable_commands(ingredients, monkeypatch)
+    _register(ingredients, GENESIS, ())
+    assert _read_state(ingredients) is LifecycleState.WRITABLE
+    (observed,) = root.CERTIFIED_ALLOWLIST.entries
+    near_miss = replace(
+        observed,
+        configuration=replace(observed.configuration, **{different_field: value}),
+        certification_ref="a/near-miss.json",
+    )
+    other = replace(near_miss, certification_ref="z/other.json")
+    monkeypatch.setattr(
+        root, "CERTIFIED_ALLOWLIST", DurabilityAllowlist(frozenset({other, near_miss}))
+    )
+
+    _, _, metadata_root, _ = ingredients
+    before = _metadata_entries(metadata_root)
+    with pytest.raises(CapabilityUnavailable) as caught:
+        _read_state(ingredients)
+    assert _metadata_entries(metadata_root) == before
+    message = str(caught.value)
+    assert f"{different_field}={getattr(observed.configuration, different_field)!r}" in message
+    assert f"{different_field}={value!r}" in message
+    assert message.index("a/near-miss.json") < message.index("z/other.json")
+    assert "obtain and review crash-certification evidence" in message
 
 
 def test_v2_store_reads_read_only_unserviceable(coordinator_on, monkeypatch) -> None:

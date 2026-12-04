@@ -106,18 +106,40 @@ def test_evidence_configuration_equals_the_matched_entry(bound_volume):
         assert evidence.declared_storage_profile == evidence.matched_entry.storage
 
 
-def test_empty_allowlist_refuses(
-    project_root, held_lock, metadata_root, test_storage_profile, certified_ext4
+def test_empty_allowlist_refuses_with_observed_tuple(
+    project_root, held_lock, metadata_root, monkeypatch
 ):
-    with held_lock(metadata_root) as lock, pytest.raises(
-        CapabilityUnavailable, match="allowlist"
-    ):
+    configuration = volume_module.VolumeConfiguration(
+        backend_id="linux",
+        backend_revision="linux-test",
+        kernel_identifier="kernel-test",
+        filesystem_type="ext4",
+        barrier_options=("async", "barrier=1"),
+        durability_features=("compat=0x3c",),
+    )
+    monkeypatch.setattr(
+        binding_module, "build_configuration", lambda *args, **kwargs: configuration
+    )
+    with held_lock(metadata_root) as lock, pytest.raises(CapabilityUnavailable) as caught:
         bind_project_volume(
             str(project_root),
             lock,
-            allowlist=CERTIFIED_ALLOWLIST,
-            storage=test_storage_profile,
+            allowlist=DurabilityAllowlist(),
+            storage=StorageProfile("profile-test"),
         )
+    message = str(caught.value)
+    for field in (
+        "backend_id='linux'",
+        "backend_revision='linux-test'",
+        "kernel_identifier='kernel-test'",
+        "filesystem_type='ext4'",
+        "barrier_options=('async', 'barrier=1')",
+        "durability_features=('compat=0x3c',)",
+        "profile_id='profile-test'",
+        "empty allowlist",
+        "docs/development.md#crash-certification-and-recertification",
+    ):
+        assert field in message
 
 
 def _certified_by_incompat() -> dict[str, AllowlistEntry]:
