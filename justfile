@@ -25,8 +25,7 @@ tt := "python3 tools/tt"
 # with work-stealing took it to 133 s with no fixture change (the development host,
 # 2026-10-17, atoms-286555); the exerciser's ~80 s SIGKILL arm is now the critical path.
 # The worker count is the host's budget: local runs go through `host-budget run` (hostkit),
-# which sets PYTEST_XDIST_AUTO_NUM_WORKERS for `-n auto` (reference: ops
-# docs/runbooks/host-configuration.md#cpu-budget). A CI runner has no host-budget, so the
+# which sets PYTEST_XDIST_AUTO_NUM_WORKERS for `-n auto`. A CI runner has no host-budget, so the
 # workflow sets the count explicitly, and `ci-python` refuses to run without one.
 # Keep one testmon run per checkout and let it finish before editing files.
 # test-fast also leaves out the three fresh-process suites (the SIGKILL matrix, the
@@ -39,10 +38,12 @@ tt := "python3 tools/tt"
 # omissions are deterministic and named here; `just test` runs everything, and on the
 # certified host it is the certification-tuple suite run (AGENTS.md, Gates).
 xdist := "-n auto --dist worksteal"
+# tt reads per-test durations from the JUnit report in its per-run directory.
+junit := " --junitxml=\"${TT_JUNIT_DIR:?run through tt}/pytest.xml\""
 # -v cancels pytest addopts -q so tt can record the testmon selection header.
-fast_cmd := "cd python && uv run --frozen pytest -v --testmon --ignore=tests/test_coordinator_kill_matrix.py --ignore=tests/test_persistence_cut_matrix.py --ignore=tests/test_exerciser.py " + xdist
-test_cmd := "cd python && uv run --frozen pytest " + xdist
-one_cmd := "cd python && uv run --frozen pytest"
+fast_cmd := "cd python && uv run --frozen pytest -v --testmon --ignore=tests/test_coordinator_kill_matrix.py --ignore=tests/test_persistence_cut_matrix.py --ignore=tests/test_exerciser.py " + xdist + junit
+test_cmd := "cd python && uv run --frozen pytest " + xdist + junit
+one_cmd := "cd python && uv run --frozen pytest" + junit
 # Hygiene and the code checks (ruff, pyright) both always run. They are kept apart so
 # each records its own timing and a hygiene failure stops before the code checks.
 check_hygiene_cmd := "python3 tools/ops-check && python3 tools/ops-docs check && tasks check && python3 python/tools/check_doc_links.py"
