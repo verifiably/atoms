@@ -149,7 +149,7 @@ def test_workspace_parent_cleanup_attempts_both_and_preserves_the_first_failure(
 
     def failing_close(self, fd):
         real_close(self, fd)
-        if fd not in parents:
+        if fd not in parents or fd in attempted:
             return
         attempted.append(fd)
         code = errno.EIO if fd == parents[0] else errno.ENOSPC
@@ -181,6 +181,32 @@ def test_workspace_parent_cleanup_attempts_both_and_preserves_the_first_failure(
                 assert caught.errno == errno.EBADF
                 continue
             backend.close_fd(fd)
+
+
+def test_workspace_creation_cleans_up_if_closing_a_parent_fails(opened_store, monkeypatch):
+    from atoms.fs.linux import LinuxBackend
+
+    backend = opened_store._binding.backend
+    assert isinstance(backend, LinuxBackend)
+    with child_dir(opened_store._binding.metadata_root_fd, "staging") as staging:
+        parent = os.fstat(staging)
+    close = backend.close_fd
+    failure = OSError(errno.EIO, "workspace parent close failed")
+    failed = False
+
+    def fail_once(fd):
+        nonlocal failed
+        matches = not failed and os.path.samestat(os.fstat(fd), parent)
+        close(fd)
+        if matches:
+            failed = True
+            raise failure
+
+    monkeypatch.setattr(backend, "close_fd", fail_once)
+    with pytest.raises(OSError) as caught:
+        opened_store.create_workspace("tx1")
+    assert caught.value is failure
+    assert opened_store.list_workspaces() == ()
 
 
 def test_creation_refuses_when_either_directory_exists(opened_store):

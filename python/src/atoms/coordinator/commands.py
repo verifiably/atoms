@@ -44,6 +44,7 @@ from atoms.chain.model import (
 from atoms.chain.read import validate_chain as _validate_chain
 from atoms.coordinator import ensure as _ensure
 from atoms.coordinator import lifecycle as _lifecycle
+from atoms.coordinator.admission import SCRATCH_ATTEMPTS
 from atoms.coordinator.admission import new_txid as _new_txid
 from atoms.coordinator.capture import PayloadSource
 from atoms.coordinator.ensure import EnsureRefusal, EnsureRefused
@@ -759,8 +760,15 @@ def ensure_files(
                 "/".join(components[:i]) for i in range(1, len(components) + 1)
             )
 
+        for _ in range(SCRATCH_ATTEMPTS):
+            opid = _new_txid()
+            if lease._store.read_record(opid) is None:
+                break
+        else:
+            raise PreconditionRefused(f"no usable ensure workspace ID after {SCRATCH_ATTEMPTS} attempts")
+
         audited = _cast(AuditedBackend, lease._binding.backend)
-        with lease._store.create_workspace(_new_txid()) as workspace:
+        with lease._store.create_workspace(opid) as workspace:
             try:
                 audited.set_declared_paths(frozenset(declared))
                 return _ensure.run(lease, workspace, items, payloads)

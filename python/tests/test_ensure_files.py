@@ -14,6 +14,7 @@ from atoms.chain.errors import PendingUnresolved
 from atoms.chain.inspect import WellFormedChain
 from atoms.coordinator import commands, execute
 from atoms.coordinator.effects.common import EffectMismatch
+from atoms.coordinator.root import _writable_recovery_lease
 from atoms.core.errors import (
     PreconditionRefused,
     ProjectApprovalRefused,
@@ -57,6 +58,18 @@ def _no_workspace(metadata: str) -> None:
         assert list((Path(metadata) / name).iterdir()) == []
 
 
+def _historical_id_without_workspace(args: RootArgs) -> str:
+    (Path(args[1]) / "d").mkdir()
+    txid = _run(args).txid
+    with _writable_recovery_lease(*args) as lease:
+        store = lease._store
+        with store.reopen_workspace(txid) as workspace:
+            store.remove_workspace(workspace)
+        assert store.read_record(txid) is not None
+    _no_workspace(args[2])
+    return txid
+
+
 def test_fresh_items_are_created_whole_in_order(coordinator_on, monkeypatch):
     args = _root(coordinator_on, monkeypatch)
     assert _ensure(args, (TWO, SECOND), (ONE, FIRST)) == (TWO, ONE)
@@ -70,6 +83,67 @@ def test_present_matching_items_create_nothing(coordinator_on, monkeypatch):
     args = _root(coordinator_on, monkeypatch)
     assert _ensure(args, (ONE, FIRST), (TWO, SECOND)) == (ONE, TWO)
     assert _ensure(args, (ONE, FIRST), (TWO, SECOND)) == ()
+
+
+@pytest.mark.parametrize("flush_parent", ["staging", "work"])
+def test_acquisition_flush_failure_removes_both_workspaces(
+    coordinator_on, monkeypatch, flush_parent
+):
+    args = _root(coordinator_on, monkeypatch)
+    parent = (Path(args[2]) / flush_parent).stat()
+    flush = LinuxBackend.flush_directory
+    failure = OSError(errno.EIO, "workspace parent flush failed")
+    failed = False
+
+    def fail_once(self, fd):
+        nonlocal failed
+        if not failed and os.path.samestat(os.fstat(fd), parent):
+            failed = True
+            raise failure
+        flush(self, fd)
+
+    monkeypatch.setattr(LinuxBackend, "flush_directory", fail_once)
+    with pytest.raises(OSError) as caught:
+        _ensure(args, (ONE, FIRST))
+    assert caught.value is failure
+    _no_workspace(args[2])
+    assert not (Path(args[1]) / ONE).exists()
+    assert _ensure(args, (ONE, FIRST)) == (ONE,)
+
+
+def test_second_workspace_mkdir_failure_preserves_the_foreign_occupant(
+    coordinator_on, monkeypatch
+):
+    args = _root(coordinator_on, monkeypatch)
+    metadata = Path(args[2])
+    work = (metadata / "work").stat()
+    mkdir = LinuxBackend.mkdir_child
+    foreign = None
+
+    def foreign_mkdir(self, fd, name, mode):
+        nonlocal foreign
+        if os.path.samestat(os.fstat(fd), work):
+            foreign = metadata / "work" / name
+            foreign.mkdir()
+        mkdir(self, fd, name, mode)
+
+    monkeypatch.setattr(LinuxBackend, "mkdir_child", foreign_mkdir)
+    with pytest.raises(FileExistsError):
+        _ensure(args, (ONE, FIRST))
+    assert foreign is not None and foreign.is_dir()
+    assert list((metadata / "staging").iterdir()) == []
+    assert not (Path(args[1]) / ONE).exists()
+
+
+def test_ensure_refuses_when_all_id_attempts_hit_retained_history(coordinator_on, monkeypatch):
+    args = _root(coordinator_on, monkeypatch)
+    historical = _historical_id_without_workspace(args)
+    monkeypatch.setattr(commands, "_new_txid", lambda: historical)
+
+    with pytest.raises(PreconditionRefused, match="no usable.*ID"):
+        _ensure(args, (ONE, FIRST))
+    _no_workspace(args[2])
+    assert not (Path(args[1]) / ONE).exists()
 
 
 def test_a_present_file_is_not_compared_by_mode(coordinator_on, monkeypatch):

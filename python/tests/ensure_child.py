@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextlib import nullcontext
 from typing import cast
+from unittest.mock import patch
 
-from atoms.coordinator import root
+from atoms.coordinator import commands, root
 from atoms.coordinator.commands import ensure_files
 from atoms.fs.backend import Backend
 from atoms.fs.linux import LinuxBackend
@@ -26,7 +28,9 @@ def main(project: str, metadata: str) -> None:
     raw = LinuxBackend()
     with acquire_project_lock(raw, metadata) as probe:
         root.CERTIFIED_ALLOWLIST = build_test_allowlist(probe, project, STORAGE)
-    ensure_files(cast(Backend, KillingBackend(raw, **config)), project, metadata, STORAGE, ITEMS, PAYLOADS)
+    ids = config.pop("ids", None)
+    with nullcontext() if ids is None else patch.object(commands, "_new_txid", side_effect=ids):
+        ensure_files(cast(Backend, KillingBackend(raw, **config)), project, metadata, STORAGE, ITEMS, PAYLOADS)
 
 
 if __name__ == "__main__":

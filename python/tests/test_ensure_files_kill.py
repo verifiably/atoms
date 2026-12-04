@@ -18,7 +18,7 @@ from atoms.fs.backend import Backend
 from atoms.fs.linux import LinuxBackend
 from tests.ensure_child import FILES, ITEMS, PAYLOADS
 from tests.fs_support import RecordingBackend
-from tests.test_ensure_files import RootArgs, _no_workspace, _root
+from tests.test_ensure_files import RootArgs, _historical_id_without_workspace, _no_workspace, _root
 
 PYTHON_ROOT = Path(__file__).resolve().parents[1]
 METHODS = (
@@ -61,14 +61,18 @@ def _events(args: RootArgs) -> _CutRecording:
     return recorder
 
 
-def _kill(args: RootArgs, method: str, countdown: int, test_home: Path) -> None:
+def _kill(
+    args: RootArgs, method: str, countdown: int, test_home: Path, *, ids: tuple[str, ...] = ()
+) -> None:
     completed = subprocess.run(
         [sys.executable, "-m", "tests.ensure_child", args[1], args[2]],
         cwd=PYTHON_ROOT,
         env={
             "PATH": os.defpath,
             "HOME": str(test_home),
-            "ATOMS_ENSURE_CONFIG": json.dumps({"method": method, "countdown": countdown}),
+            "ATOMS_ENSURE_CONFIG": json.dumps(
+                {"method": method, "countdown": countdown, "ids": ids or None}
+            ),
         },
         capture_output=True,
         text=True,
@@ -81,6 +85,12 @@ def _kill(args: RootArgs, method: str, countdown: int, test_home: Path) -> None:
 def _contents(project: str) -> tuple[bytes | None, ...]:
     targets = (Path(project) / path for path, _ in FILES)
     return tuple(target.read_bytes() if target.exists() else None for target in targets)
+
+
+def _first_file_transfer(args: RootArgs) -> int:
+    events = _events(args).backend.events
+    first_publish = events.index("transfer_noclobber:0->one")
+    return sum(event.startswith("transfer_noclobber:") for event in events[: first_publish + 1])
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -114,15 +124,35 @@ def test_a_kill_at_every_backend_call_leaves_whole_or_absent_and_a_second_call_c
 
 
 def test_a_kill_with_a_staged_file_does_not_break_the_next_lease_entry(coordinator_on, monkeypatch, tmp_path):
-    events = _events(_root(coordinator_on, monkeypatch)).backend.events
-    first_publish = events.index("transfer_noclobber:0->one")
-    occurrence = sum(event.startswith("transfer_noclobber:") for event in events[: first_publish + 1])
+    occurrence = _first_file_transfer(_root(coordinator_on, monkeypatch))
     args = _root(coordinator_on, monkeypatch)
     _kill(args, "transfer_noclobber", occurrence, tmp_path)
     staged = tuple((Path(args[2]) / "staging").glob("*/*"))
     assert len(staged) == 1 and staged[0].read_bytes() == FILES[0][1]
     raw, project, metadata, storage = args
     assert append_intent(raw, project, metadata, storage, b"after interrupted placement")
+    _no_workspace(metadata)
+
+
+def test_interrupted_ensure_skips_a_retained_id_and_retry_reclaims_its_stage(
+    coordinator_on, monkeypatch, tmp_path
+):
+    trace_args = _root(coordinator_on, monkeypatch)
+    _historical_id_without_workspace(trace_args)
+    occurrence = _first_file_transfer(trace_args)
+    args = _root(coordinator_on, monkeypatch)
+    raw, project, metadata, storage = args
+    historical = _historical_id_without_workspace(args)
+    # The first transfer runs only after the first file is staged and flushed.
+    _kill(args, "transfer_noclobber", occurrence, tmp_path, ids=(historical, "fresh"))
+
+    staged = tuple((Path(metadata) / "staging").glob("*/*"))
+    assert len(staged) == 1 and staged[0].read_bytes() == FILES[0][1]
+    assert staged[0].parent.name == "fresh"
+    assert ensure_files(raw, project, metadata, storage, ITEMS, PAYLOADS) == tuple(
+        path for path, _ in FILES
+    )
+    assert _contents(project) == tuple(data for _, data in FILES)
     _no_workspace(metadata)
 
 

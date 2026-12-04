@@ -198,10 +198,14 @@ chain entry. Recovery on entry may register or settle an earlier transaction.
 The operation has no rollback. A refusal leaves the item's target as it was,
 and later items are untouched. An error after publication can leave a whole
 file visible whose durability is unknown. A retry reads and flushes it before
-relying on it. Once acquired, the workspace is removed on return or error.
-A kill or interrupted acquisition can leave a private metadata workspace for
-the next lease to reclaim. Reclamation removes unowned workspaces, removing
-regular staged files and refusing other occupants.
+relying on it. Under the lease, the command skips workspace IDs owned by any retained
+transaction record and refuses if all three attempts collide. On an acquisition error,
+the store attempts to remove the empty directories it created and flush their parents,
+preserving the original error and any foreign occupant. This also applies to transaction workspace
+acquisition. Once acquired, the ensured-file workspace is removed on return or error.
+Process interruption or failed cleanup can leave a private metadata workspace for the
+next lease to reclaim. Reclamation removes unowned workspaces, removing regular staged
+files and refusing other occupants.
 
 ## Recovery
 

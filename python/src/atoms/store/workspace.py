@@ -194,9 +194,12 @@ def _open_both(store: Store, txid: str, staging_parent: int, work_parent: int) -
     staging_fd = _open_child(store, staging_parent, STAGING_PARENT, txid)
     try:
         work_fd = _open_child(store, work_parent, WORK_PARENT, txid)
-    except BaseException:
+    except BaseException as failure:
         if staging_fd is not None:
-            backend.close_fd(staging_fd)
+            try:
+                backend.close_fd(staging_fd)
+            except OSError as cleanup:
+                failure.add_note(f"closing staging/{txid} also failed: {cleanup!r}")
         raise
     return Workspace(
         store=store,
@@ -207,29 +210,72 @@ def _open_both(store: Store, txid: str, staging_parent: int, work_parent: int) -
     )
 
 
+def _discard_created_directories(
+    store: Store, txid: str, created: dict[str, os.stat_result], failure: BaseException
+) -> None:
+    from atoms.store.connection import gate
+
+    backend = store._binding._backend
+    for parent, identity in created.items():
+        try:
+            parent_fd = _parent_fd(store, parent)
+            try:
+                current = _stat_or_none(parent_fd, txid)
+                if current is None:
+                    continue
+                if not os.path.samestat(identity, current):
+                    failure.add_note(f"workspace cleanup left the replacement at {parent}/{txid}")
+                    continue
+                gate(store._binding)
+                backend.rmdir_child(parent_fd, txid)
+                backend.flush_directory(parent_fd)
+            finally:
+                backend.close_fd(parent_fd)
+        except (OSError, ProtocolError) as cleanup:
+            failure.add_note(f"workspace cleanup at {parent}/{txid} also failed: {cleanup!r}")
+
+
 def create_workspace(store: Store, txid: str) -> Workspace:
+    from atoms.store.connection import gate
+
     store._require_live()
     backend = store._binding._backend
     require_identifier("txid", txid)
     staging_parent, work_parent = _parent_fds(store)
+    parents = {STAGING_PARENT: staging_parent, WORK_PARENT: work_parent}
+    created: dict[str, os.stat_result] = {}
+    workspace = None
     try:
-        for parent_fd, parent in ((staging_parent, STAGING_PARENT), (work_parent, WORK_PARENT)):
-            if _stat_or_none(parent_fd, txid) is not None:
-                raise ProtocolError(
-                    f"{parent}/{txid} already exists; a survivor is evidence about a "
-                    "previous attempt and adoption would bypass the occupancy question"
-                )
-        from atoms.store.connection import gate
-
-        gate(store._binding)
-        backend.mkdir_child(staging_parent, txid, 0o700)
-        gate(store._binding)
-        backend.mkdir_child(work_parent, txid, 0o700)
-        backend.flush_directory(staging_parent)
-        backend.flush_directory(work_parent)
-        return _issue(store, _open_both(store, txid, staging_parent, work_parent))
-    finally:
-        close_all(backend, (staging_parent, work_parent))
+        try:
+            for parent, parent_fd in parents.items():
+                if _stat_or_none(parent_fd, txid) is not None:
+                    raise ProtocolError(
+                        f"{parent}/{txid} already exists; a survivor is evidence about a "
+                        "previous attempt and adoption would bypass the occupancy question"
+                    )
+            for parent, parent_fd in parents.items():
+                gate(store._binding)
+                backend.mkdir_child(parent_fd, txid, 0o700)
+                created[parent] = os.stat(txid, dir_fd=parent_fd, follow_symlinks=False)
+            for parent_fd in parents.values():
+                backend.flush_directory(parent_fd)
+            workspace = _open_both(store, txid, staging_parent, work_parent)
+        except BaseException as failure:
+            try:
+                close_all(backend, parents.values())
+            except OSError as cleanup:
+                failure.add_note(f"closing workspace parents also failed: {cleanup!r}")
+            raise
+        close_all(backend, parents.values())
+        return _issue(store, workspace)
+    except BaseException as failure:
+        _discard_created_directories(store, txid, created, failure)
+        if workspace is not None:
+            try:
+                workspace.close()
+            except OSError as cleanup:
+                failure.add_note(f"closing workspace {txid!r} also failed: {cleanup!r}")
+        raise
 
 
 def reopen_workspace(store: Store, txid: str) -> Workspace:
