@@ -853,6 +853,27 @@ def require_source_head(value: object) -> str:
     return value
 
 
+def _validate_registered_surface(value: object) -> tuple[str, ...]:
+    from atoms.core.errors import SpecValidationError
+    from atoms.core.paths import require_rel_path
+
+    if type(value) is not tuple or any(type(path) is not str for path in value):
+        raise PreconditionRefused(
+            "registered_surface must be an exact tuple of exact strings"
+        )
+    paths = cast(tuple[str, ...], value)
+    if paths != tuple(sorted(paths)):
+        raise PreconditionRefused("registered_surface must be sorted")
+    if len(paths) != len(set(paths)):
+        raise PreconditionRefused("registered_surface must be duplicate-free")
+    try:
+        for path in paths:
+            require_rel_path("registered surface path", path)
+    except SpecValidationError as caught:
+        raise PreconditionRefused(str(caught)) from caught
+    return paths
+
+
 def require_overrides(value: object) -> tuple[DestinationOverride, ...]:
     from atoms.core.errors import SpecValidationError
     from atoms.core.paths import require_rel_path

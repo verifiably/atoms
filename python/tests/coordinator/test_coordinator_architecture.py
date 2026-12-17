@@ -164,6 +164,7 @@ def test_authority_minting_and_halt_persistence_have_one_caller_each():
 def test_effect_modules_are_syscall_only_and_execution_ignores_dependencies():
     forbidden = {
         "atoms.chain",
+        "atoms.coordinator._copy",
         "atoms.coordinator.commands",
         "atoms.coordinator.commit",
         "atoms.coordinator.execute",
