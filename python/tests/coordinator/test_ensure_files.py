@@ -27,10 +27,11 @@ from atoms.fs.backend import Backend
 from atoms.fs.linux import LinuxBackend
 from atoms.fs.volume import StorageProfile
 from atoms.store.connection import Store
-from tests.coordinator.test_coordinator_commands import _durable_entries, _enable_commands, _register
-from tests.coordinator.test_lifecycle_commands import _cold_copy
+from tests.coordinator.test_coordinator_commands import _durable_entries
 from tests.coordinator.test_pending_gate import _run, _unsettle
 from tests.fixtures.coordinator.capture_support import DictPayloads, digest_of, state_of
+from tests.fixtures.coordinator.coordinator_support import _enable_commands, _register
+from tests.fixtures.coordinator.lifecycle_support import _cold_copy
 
 ONE = "a/b/one"
 TWO = "c/d/two"

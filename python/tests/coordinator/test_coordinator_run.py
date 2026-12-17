@@ -36,14 +36,14 @@ from atoms.fs.linux import LinuxBackend
 from tests.coordinator.test_coordinator_commands import (
     _append,
     _durable_entries,
-    _enable_commands,
-    _register,
 )
 from tests.fixtures.coordinator.capture_support import DictPayloads, digest_of
 from tests.fixtures.coordinator.coordinator_support import (
     AFTER,
     BEFORE,
     POST,
+    _enable_commands,
+    _register,
     create_file_spec,
     deep_directory_spec,
     delete_spec,

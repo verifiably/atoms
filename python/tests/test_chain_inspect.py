@@ -45,11 +45,8 @@ from atoms.core.scratch import CHAIN_LEAF
 from atoms.fs import audit
 from atoms.fs.audit import AuditedBackend
 from atoms.fs.linux import LinuxBackend
-from tests.coordinator.test_coordinator_commands import (
-    _durable_entries,
-    _enable_commands,
-    _register,
-)
+from tests.coordinator.test_coordinator_commands import _durable_entries
+from tests.fixtures.coordinator.coordinator_support import _enable_commands, _register
 
 CONTENT = "sha256:" + "1" * 64
 MISSING = "b" * 64

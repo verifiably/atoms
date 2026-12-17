@@ -18,11 +18,8 @@ from atoms.core.fingerprint import (
     SymlinkState,
 )
 from atoms.fs.linux import LinuxBackend
-from tests.coordinator.test_coordinator_commands import (
-    _durable_entries,
-    _enable_commands,
-    _register,
-)
+from tests.coordinator.test_coordinator_commands import _durable_entries
+from tests.fixtures.coordinator.coordinator_support import _enable_commands, _register
 
 PAYLOAD = b"captured bytes"
 

@@ -13,9 +13,17 @@ from atoms.coordinator.commands import run_transaction
 from atoms.coordinator.effects.common import EffectMismatch
 from atoms.core.errors import PreconditionRefused, TransactionHalted
 from atoms.core.recovery import CommitDecision, TransactionState
-from tests.coordinator.test_coordinator_commands import _enable_commands, _register
 from tests.fixtures.coordinator.capture_support import DictPayloads, digest_of
-from tests.fixtures.coordinator.coordinator_support import AFTER, BEFORE, POST, PRE, create_file_spec, replace_spec
+from tests.fixtures.coordinator.coordinator_support import (
+    AFTER,
+    BEFORE,
+    POST,
+    PRE,
+    _enable_commands,
+    _register,
+    create_file_spec,
+    replace_spec,
+)
 
 
 def _active_record(metadata_root: str):

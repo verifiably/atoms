@@ -15,9 +15,14 @@ from atoms.coordinator.commands import run_transaction
 from atoms.core.errors import PreconditionRefused
 from atoms.core.recovery import TransactionState
 from atoms.store.errors import MetadataStoreInvalid
-from tests.coordinator.test_coordinator_commands import _durable_entries, _enable_commands, _register
+from tests.coordinator.test_coordinator_commands import _durable_entries
 from tests.fixtures.coordinator.capture_support import DictPayloads, digest_of
-from tests.fixtures.coordinator.coordinator_support import AFTER, create_file_spec
+from tests.fixtures.coordinator.coordinator_support import (
+    AFTER,
+    _enable_commands,
+    _register,
+    create_file_spec,
+)
 
 
 def _record(metadata_root: str):

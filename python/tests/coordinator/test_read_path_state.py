@@ -28,8 +28,8 @@ from atoms.core.fingerprint import (
     SymlinkState,
 )
 from atoms.core.scratch import CHAIN_LEAF
-from tests.coordinator.test_coordinator_commands import _enable_commands, _register
-from tests.coordinator.test_lifecycle_commands import (
+from tests.fixtures.coordinator.coordinator_support import _enable_commands, _register
+from tests.fixtures.coordinator.lifecycle_support import (
     GENESIS,
     _cold_copy,
     _copy_targets,

@@ -505,3 +505,23 @@ def occupy_the_scratch_leaf(lease: Lease, approved: ProjectApprovedSpec) -> str:
         )
     )
     return relative
+
+
+def _enable_commands(ingredients, monkeypatch) -> None:
+    from atoms.coordinator import root
+    from atoms.fs.lock import acquire_project_lock
+    from tests.fs_support import build_test_allowlist
+
+    backend, project_root, metadata_root, storage = ingredients
+    with acquire_project_lock(backend, metadata_root) as lock:
+        allowlist = build_test_allowlist(lock, project_root, storage)
+    monkeypatch.setattr(root, "CERTIFIED_ALLOWLIST", allowlist)
+
+
+def _register(ingredients, payload, surface):
+    from atoms.coordinator.commands import register_root
+
+    backend, project_root, metadata_root, storage = ingredients
+    return register_root(
+        backend, project_root, metadata_root, storage, payload, surface
+    )

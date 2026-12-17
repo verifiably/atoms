@@ -14,8 +14,8 @@ import pytest
 
 from atoms.coordinator.commands import register_root
 from atoms.fs.linux import LinuxBackend
-from tests.coordinator.test_coordinator_commands import _enable_commands
 from tests.fixtures.coordinator.coordinator_child import STORAGE
+from tests.fixtures.coordinator.coordinator_support import _enable_commands
 
 ROOT = Path(__file__).resolve().parents[2]
 

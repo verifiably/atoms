@@ -247,7 +247,7 @@ def setup_clean(entry: Scenario, ingredients, monkeypatch) -> None:
     entry-unit enumeration.
     """
     from atoms.coordinator.commands import register_root
-    from tests.coordinator.test_coordinator_commands import _enable_commands
+    from tests.fixtures.coordinator.coordinator_support import _enable_commands
 
     backend, project_root, metadata_root, storage = ingredients
     _enable_commands(ingredients, monkeypatch)

@@ -10,13 +10,14 @@ from atoms.coordinator.commands import read_chain, run_transaction
 from atoms.core.effects import MoveNoClobber
 from atoms.core.fingerprint import ABSENT, DirectoryState
 from atoms.core.spec import build_spec
-from tests.coordinator.test_coordinator_commands import _enable_commands, _register
 from tests.fixtures.coordinator.capture_support import DictPayloads, digest_of
 from tests.fixtures.coordinator.coordinator_support import (
     AFTER,
     BEFORE,
     POST,
     PRE,
+    _enable_commands,
+    _register,
     create_file_spec,
     delete_spec,
     directory_spec,

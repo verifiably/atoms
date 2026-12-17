@@ -12,9 +12,13 @@ from atoms.core.recovery import apply_recovery_plan
 from atoms.fs.binding import bind_project_volume
 from atoms.fs.lock import acquire_project_lock
 from atoms.store.connection import open_store
-from tests.coordinator.test_coordinator_commands import _enable_commands, _register
 from tests.fixtures.coordinator.capture_support import DictPayloads, digest_of
-from tests.fixtures.coordinator.coordinator_support import AFTER, create_file_spec
+from tests.fixtures.coordinator.coordinator_support import (
+    AFTER,
+    _enable_commands,
+    _register,
+    create_file_spec,
+)
 from tests.fs_support import build_test_allowlist
 
 

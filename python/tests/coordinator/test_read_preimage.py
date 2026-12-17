@@ -24,9 +24,9 @@ from atoms.fs.backend import Backend
 from atoms.fs.volume import StorageProfile
 from atoms.store.connection import Store
 from atoms.store.errors import MetadataStoreInvalid
-from tests.coordinator.test_coordinator_commands import _enable_commands, _register
 from tests.coordinator.test_coordinator_lease import _contend
 from tests.fixtures.coordinator.capture_support import DictPayloads
+from tests.fixtures.coordinator.coordinator_support import _enable_commands, _register
 from tests.fixtures.store.store_support import digest_of, file_state
 
 _Ingredients = tuple[Backend, str, str, StorageProfile]
@@ -352,8 +352,13 @@ def _snapshot(*roots):
 @pytest.mark.parametrize("state", ["metadata-less", "missing-lock", "unserviceable", "serviceable", "cold", "mismatched", "v2"])
 def test_nonwritable_reads_refuse_without_writes(coordinator_on, monkeypatch, state):
     from atoms.coordinator import lifecycle, root
-    from tests.coordinator.test_lifecycle_commands import _cold_copy, _copy_targets, _grant, _replicate
-    from tests.fixtures.coordinator.lifecycle_support import fabricate_v2_store
+    from tests.fixtures.coordinator.lifecycle_support import (
+        _cold_copy,
+        _copy_targets,
+        _grant,
+        _replicate,
+        fabricate_v2_store,
+    )
 
     if state in ("metadata-less", "v2"):
         ingredients = coordinator_on()
