@@ -756,6 +756,33 @@ def test_fork_applies_overrides_before_baseline(coordinator_on, monkeypatch) -> 
     assert (Path(dest_root) / "manifest.json").read_bytes() == b"child manifest"
 
 
+def test_fork_override_invalid_write_propagates_protocol_error_before_grant(
+    coordinator_on, monkeypatch
+) -> None:
+    from atoms.core.errors import ProtocolError
+    from atoms.fs.linux import LinuxBackend
+
+    ingredients = coordinator_on()
+    head = _seed_source(ingredients, monkeypatch)
+    backend, _project_root, _metadata_root, storage = ingredients
+    dest_root, dest_metadata = _copy_targets(ingredients, "forkbadwrite")
+
+    real_write = LinuxBackend.write
+
+    def stall_override(self, fd: int, data: bytes) -> int:
+        if data == b"child manifest":
+            return 0
+        return real_write(self, fd, data)
+
+    monkeypatch.setattr(LinuxBackend, "write", stall_override)
+    with pytest.raises(ProtocolError, match="valid forward step"):
+        _fork(ingredients, dest_root, dest_metadata, head)
+    assert (
+        read_lifecycle_state(backend, dest_root, dest_metadata, storage)
+        is not LifecycleState.WRITABLE
+    )
+
+
 def test_fork_appends_a_new_chain_with_the_supplied_genesis_bytes(
     coordinator_on, monkeypatch
 ) -> None:

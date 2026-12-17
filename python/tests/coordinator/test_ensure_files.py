@@ -18,6 +18,7 @@ from atoms.coordinator.root import _writable_recovery_lease
 from atoms.core.errors import (
     PreconditionRefused,
     ProjectApprovalRefused,
+    ProtocolError,
     SpecValidationError,
 )
 from atoms.core.recovery import CommitDecision, TransactionState
@@ -402,3 +403,38 @@ def test_invalid_creation_mode_refuses_before_opening_or_creating_target(
     else:
         assert not target.exists()
     _no_workspace(metadata)
+
+
+def test_invalid_staging_write_propagates_protocol_error_without_transfer(
+    coordinator_on, monkeypatch
+):
+    args = _root(coordinator_on, monkeypatch)
+    transfers_after_stall: list[tuple[str, str]] = []
+    published: list[tuple[str, str]] = []
+    stalled = False
+    real_write = LinuxBackend.write
+    real_transfer = LinuxBackend.transfer_noclobber
+
+    def stall_staging_write(self, fd, data):
+        nonlocal stalled
+        if data == FIRST:
+            stalled = True
+            return 0
+        return real_write(self, fd, data)
+
+    def record_transfer(self, src_fd, src, dst_fd, dst):
+        if stalled:
+            transfers_after_stall.append((src, dst))
+        if dst == "one":
+            published.append((src, dst))
+        return real_transfer(self, src_fd, src, dst_fd, dst)
+
+    monkeypatch.setattr(LinuxBackend, "write", stall_staging_write)
+    monkeypatch.setattr(LinuxBackend, "transfer_noclobber", record_transfer)
+    with pytest.raises(ProtocolError, match="valid forward step"):
+        _ensure(args, (ONE, FIRST))
+    assert stalled is True
+    assert transfers_after_stall == []
+    assert published == []
+    assert not (Path(args[1]) / ONE).exists()
+    _no_workspace(args[2])

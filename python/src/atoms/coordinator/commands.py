@@ -95,7 +95,7 @@ from atoms.core.recovery.model import (
 from atoms.core.scratch import CHAIN_LEAF
 from atoms.core.spec import TransactionSpec
 from atoms.fs.audit import AuditedBackend, Provenance, RootKind
-from atoms.fs.backend import Backend
+from atoms.fs.backend import Backend, write_all
 from atoms.fs.lock import (
     acquire_existing_project_lock,
     close_all,
@@ -1494,9 +1494,7 @@ def _apply_overrides(plan: _CopyPlan, dest_backend, dest_root_fd: int) -> None:
                 dest_backend.unlink_child(parent_fd, leaf)
             fd = dest_backend.create_exclusive(parent_fd, leaf, override.mode)
             try:
-                offset = 0
-                while offset < len(override.payload):
-                    offset += dest_backend.write(fd, override.payload[offset:])
+                write_all(dest_backend, fd, override.payload)
                 dest_backend.set_mode(fd, override.mode)
                 dest_backend.flush_file(fd)
             finally:

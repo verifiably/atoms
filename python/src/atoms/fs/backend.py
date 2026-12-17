@@ -15,6 +15,8 @@ import os
 from collections.abc import Callable
 from typing import Protocol
 
+from atoms.core.errors import ProtocolError
+
 # Errno values that conclusively mean "this volume does not support the operation".
 #
 # EINVAL from renameat2 and EPERM from link are ambiguous in general — they equally
@@ -145,3 +147,13 @@ class Backend(Protocol):
     def try_lock_exclusive(self, fd: int) -> bool:
         """Non-blocking acquisition. A successful lock proves acquisition, not exclusion."""
         ...
+
+
+def write_all(backend: Backend, fd: int, data: bytes) -> None:
+    """Write all bytes through `backend`, requiring a valid forward step each call."""
+    offset = 0
+    while offset < len(data):
+        written = backend.write(fd, data[offset:])
+        if type(written) is not int or not 0 < written <= len(data) - offset:
+            raise ProtocolError("backend.write did not make a valid forward step")
+        offset += written

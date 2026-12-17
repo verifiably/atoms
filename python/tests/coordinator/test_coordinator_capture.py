@@ -682,3 +682,23 @@ def test_a_duck_typed_workspace_refuses_before_anything_is_staged(leased):
                     payloads_for_replace(),
                 )
             assert os.listdir(workspace.staging_fd) == []
+
+
+def test_capture_propagates_protocol_error_on_invalid_staging_write(
+    leased, monkeypatch
+):
+    from atoms.coordinator.capture import capture_initial_surface
+    from atoms.coordinator.prepare import open_workspace
+    from atoms.fs.linux import LinuxBackend
+
+    with leased() as lease:
+        approved = approved_replace(lease)
+        monkeypatch.setattr(LinuxBackend, "write", lambda _self, _fd, _data: 0)
+        with (
+            open_workspace(lease, approved) as workspace,
+            pytest.raises(ProtocolError, match="valid forward step"),
+            capture_initial_surface(
+                lease, approved, workspace, payloads_for_replace()
+            ),
+        ):
+            pass

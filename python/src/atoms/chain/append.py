@@ -17,6 +17,7 @@ from atoms.chain.read import (
 from atoms.core.errors import ProtocolError
 from atoms.core.scratch import CHAIN_LEAF
 from atoms.fs.audit import AuditedBackend, Provenance, RootKind
+from atoms.fs.backend import write_all
 
 _CHAIN_LOOKUP_CONTRADICTIONS = frozenset(
     {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EXDEV}
@@ -182,15 +183,6 @@ def apply_survivors(
     return fresh
 
 
-def _write_all(backend: AuditedBackend, fd: int, data: bytes) -> None:
-    offset = 0
-    while offset < len(data):
-        written = backend.write(fd, data[offset:])
-        if type(written) is not int or not 0 < written <= len(data) - offset:
-            raise ProtocolError("backend.write did not make a valid forward step")
-        offset += written
-
-
 def _prove_eexist(
     backend: AuditedBackend,
     chain_fd: int,
@@ -231,7 +223,7 @@ def append_entry(
             raise ChainStateInvalid("the staging leaf appeared after validation") from caught
         raise
     try:
-        _write_all(backend, staging_fd, envelope)
+        write_all(backend, staging_fd, envelope)
         backend.flush_file(staging_fd)
     finally:
         backend.close_fd(staging_fd)

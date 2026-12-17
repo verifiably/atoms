@@ -34,7 +34,7 @@ from atoms.core.recovery.model import (
     ObservedSymlink,
     ObservedUnrecognized,
 )
-from atoms.fs.backend import Backend
+from atoms.fs.backend import Backend, write_all
 from atoms.fs.lock import close_all
 
 _READ_CHUNK = 1 << 20
@@ -221,7 +221,7 @@ class Observation:
                 digest.update(chunk)
                 length += len(chunk)
                 if sink_fd is not None:
-                    _write_all(self._backend, sink_fd, chunk)
+                    write_all(self._backend, sink_fd, chunk)
         return ObservedFile(
             state=FileState(
                 content_hash="sha256:" + digest.hexdigest(),
@@ -345,9 +345,3 @@ def _read_exactly(fd: int, size: int) -> bytes:
         parts.append(chunk)
         remaining -= len(chunk)
     return b"".join(parts)
-
-
-def _write_all(backend: Backend, fd: int, chunk: bytes) -> None:
-    view = memoryview(chunk)
-    while view:
-        view = view[backend.write(fd, bytes(view)) :]

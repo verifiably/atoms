@@ -4,7 +4,8 @@ import stat
 
 import pytest
 
-from atoms.fs.backend import UNSUPPORTED_ERRNO
+from atoms.core.errors import ProtocolError
+from atoms.fs.backend import UNSUPPORTED_ERRNO, Backend, write_all
 
 
 def test_unsupported_errno_sets_exclude_ambiguous_generic_failures():
@@ -423,3 +424,38 @@ def test_close_fd_closes_the_descriptor(tmp_path, linux_backend):
     with pytest.raises(OSError) as caught:
         os.fstat(root_fd)
     assert caught.value.errno == errno.EBADF
+
+
+def test_write_all_handles_empty_and_partial_writes():
+    from typing import cast
+
+    calls: list[tuple[int, bytes]] = []
+    steps = iter((2, 3, 1))
+
+    class PartialBackend:
+        def write(self, fd: int, data: bytes) -> int:
+            calls.append((fd, data))
+            return next(steps)
+
+    backend = cast(Backend, PartialBackend())
+    write_all(backend, 7, b"")
+    assert calls == []
+
+    write_all(backend, 7, b"abcdef")
+    assert calls == [(7, b"abcdef"), (7, b"cdef"), (7, b"f")]
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [0, -1, 7, True, False, None, "1", 1.0],
+    ids=["zero", "negative", "oversize", "true", "false", "none", "str", "float"],
+)
+def test_write_all_rejects_invalid_write_progress(returned):
+    from typing import cast
+
+    class BadWriteBackend:
+        def write(self, fd: int, data: bytes) -> object:
+            return returned
+
+    with pytest.raises(ProtocolError, match="valid forward step"):
+        write_all(cast(Backend, BadWriteBackend()), 7, b"abcdef")

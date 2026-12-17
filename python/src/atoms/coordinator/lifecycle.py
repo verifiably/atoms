@@ -42,7 +42,7 @@ from atoms.core.fingerprint import (
     SymlinkState,
 )
 from atoms.core.scratch import CHAIN_LEAF, ROOT_CLAIM_LEAF
-from atoms.fs.backend import Backend
+from atoms.fs.backend import Backend, write_all
 from atoms.fs.lock import HeldProjectLock, establish_root
 from atoms.fs.volume import (
     DurabilityAllowlist,
@@ -336,15 +336,6 @@ def decode_claim(data: bytes) -> RootClaim:
     )
 
 
-def _write_all(backend: Backend, fd: int, data: bytes) -> None:
-    offset = 0
-    while offset < len(data):
-        written = backend.write(fd, data[offset:])
-        if type(written) is not int or not 0 < written <= len(data) - offset:
-            raise ProtocolError("backend.write did not make a valid forward step")
-        offset += written
-
-
 def _read_fd(fd: int) -> bytes:
     chunks: list[bytes] = []
     while True:
@@ -362,7 +353,7 @@ def create_root_claim(backend: Backend, root_fd: int, claim: bytes) -> None:
     """
     fd = backend.create_exclusive(root_fd, ROOT_CLAIM_LEAF, CLAIM_MODE)
     try:
-        _write_all(backend, fd, claim)
+        write_all(backend, fd, claim)
         backend.flush_file(fd)
     finally:
         backend.close_fd(fd)
@@ -986,7 +977,7 @@ def _publish_claimed_destination(
             try:
                 fd = backend.create_exclusive(sibling_fd, ROOT_CLAIM_LEAF, CLAIM_MODE)
                 try:
-                    _write_all(backend, fd, claim)
+                    write_all(backend, fd, claim)
                     backend.flush_file(fd)
                 finally:
                     backend.close_fd(fd)
@@ -1210,7 +1201,7 @@ def _copy_tree(
                 content = source_bytes(path, state)
                 fd = dest_backend.create_exclusive(parent_fd, leaf, state.mode)
                 try:
-                    _write_all(dest_backend, fd, content)
+                    write_all(dest_backend, fd, content)
                     dest_backend.set_mode(fd, state.mode)
                     dest_backend.flush_file(fd)
                 finally:

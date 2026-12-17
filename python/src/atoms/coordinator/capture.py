@@ -31,6 +31,7 @@ from atoms.core.recovery.model import (
 )
 from atoms.core.recovery.snapshot import PersistentNode
 from atoms.fs.approval import ProjectApprovedSpec
+from atoms.fs.backend import write_all
 from atoms.fs.observe import Observation, translated_lookup
 from atoms.store.blobs import StagedBlob, digest_to_leaf
 from atoms.store.records import referenced_digests
@@ -338,9 +339,7 @@ def _stream_into(backend, stream: IO[bytes], sink_fd: int) -> tuple[str, int]:
                 break
             digest.update(chunk)
             length += len(chunk)
-            view = memoryview(chunk)
-            while view:
-                view = view[backend.write(sink_fd, bytes(view)) :]
+            write_all(backend, sink_fd, chunk)
     return "sha256:" + digest.hexdigest(), length
 
 

@@ -392,3 +392,26 @@ def test_an_undefined_errno_propagates_as_itself():
     with pytest.raises(OSError) as caught, translated_lookup("probing"):
         raise OSError(errno.ENOSPC, "full")
     assert caught.value.errno == errno.ENOSPC
+
+
+@pytest.mark.parametrize("returned", [0, -1, 100], ids=["zero", "negative", "oversize"])
+def test_observe_file_propagates_protocol_error_on_invalid_sink_write(
+    project, monkeypatch, returned
+):
+    root, fd = project
+    (root / "f.txt").write_bytes(b"payload")
+    sink = os.open(
+        str(root / "sink.bin"),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+        0o600,
+    )
+    backend = LinuxBackend()
+    monkeypatch.setattr(backend, "write", lambda _fd, _data: returned)
+    try:
+        with (
+            Observation(backend) as observation,
+            pytest.raises(ProtocolError, match="valid forward step"),
+        ):
+            observation.observe(fd, "f.txt", sink_fd=sink)
+    finally:
+        os.close(sink)
