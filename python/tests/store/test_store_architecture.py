@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import re
-from importlib.util import resolve_name
 from pathlib import Path
 from textwrap import dedent
 
@@ -17,6 +16,7 @@ from tests.architecture_support import (
     handler_nodes,
     oserror_handler_discriminates,
     parametrize_names,
+    resolved_imports,
     unregistered_test_arguments,
 )
 
@@ -107,27 +107,6 @@ def _package_for(path: Path) -> str:
     return ".".join(module[:-1])
 
 
-def _imported_modules(tree: ast.Module, *, package: str) -> set[str]:
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            imported_from = (
-                resolve_name(f"{'.' * node.level}{module}", package)
-                if node.level
-                else module
-            )
-            names.add(imported_from)
-            names.update(
-                f"{imported_from}.{alias.name}"
-                for alias in node.names
-                if alias.name != "*"
-            )
-    return names
-
-
 @pytest.mark.parametrize(
     "path",
     sorted((PACKAGE.parent / "fs").glob("*.py"))
@@ -137,7 +116,7 @@ def _imported_modules(tree: ast.Module, *, package: str) -> set[str]:
 def test_neither_fs_nor_core_imports_the_store(path):
     assert not any(
         module.startswith("atoms.store")
-        for module in _imported_modules(_tree(path), package=_package_for(path))
+        for module in resolved_imports(_tree(path), package=_package_for(path))
     ), f"{path.name} imports atoms.store"
 
 

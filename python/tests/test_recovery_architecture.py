@@ -2,7 +2,6 @@ import ast
 import inspect
 import subprocess
 import sys
-from importlib.util import resolve_name
 from pathlib import Path
 from typing import get_type_hints
 
@@ -11,44 +10,20 @@ import pytest
 from atoms.core import recovery
 from atoms.core.compiler import CompiledSpec
 from atoms.core.spec import TransactionSpec
-from tests.architecture_support import fixture_names, unregistered_test_arguments
+from tests.architecture_support import (
+    fixture_names,
+    resolved_imports,
+    unregistered_test_arguments,
+)
 
 _CLASSIFIER_MODULE = "atoms.core.recovery.classifier"
-
-
-def _resolved_import_targets(
-    source: str,
-    *,
-    package: str,
-) -> set[str]:
-    tree = ast.parse(source)
-    targets: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            targets.update(alias.name for alias in node.names)
-            continue
-        if not isinstance(node, ast.ImportFrom):
-            continue
-        module = node.module or ""
-        imported_from = (
-            resolve_name(f"{'.' * node.level}{module}", package)
-            if node.level
-            else module
-        )
-        targets.add(imported_from)
-        targets.update(
-            f"{imported_from}.{alias.name}"
-            for alias in node.names
-            if alias.name != "*"
-        )
-    return targets
 
 
 def _imports_classifier(source: str, *, package: str) -> bool:
     return any(
         target == _CLASSIFIER_MODULE
         or target.startswith(f"{_CLASSIFIER_MODULE}.")
-        for target in _resolved_import_targets(source, package=package)
+        for target in resolved_imports(ast.parse(source), package=package)
     )
 
 
@@ -102,8 +77,9 @@ def test_authorization_imports_only_the_shared_classifier_guard():
         / "recovery"
         / "authorization.py"
     )
-    targets = _resolved_import_targets(
-        source_path.read_text(encoding="utf-8"), package="atoms.core.recovery"
+    targets = resolved_imports(
+        ast.parse(source_path.read_text(encoding="utf-8")),
+        package="atoms.core.recovery",
     )
     assert {
         target for target in targets if target.startswith(_CLASSIFIER_MODULE)

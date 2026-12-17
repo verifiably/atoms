@@ -3,41 +3,18 @@
 from __future__ import annotations
 
 import ast
-from importlib.util import resolve_name
 from pathlib import Path
 
 from tests.architecture_support import (
     decorator_name,
     fixture_names,
+    resolved_imports,
     unregistered_test_arguments,
 )
 
 SOURCE_ROOT = Path(__file__).parents[2] / "src" / "atoms"
 TESTS = Path(__file__).parent
 _STORE_IMPORT_EXEMPT = {"coordinator", "store"}
-
-
-def _resolved_imports(tree: ast.Module, *, package: str) -> set[str]:
-    targets: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            targets.update(alias.name for alias in node.names)
-            continue
-        if not isinstance(node, ast.ImportFrom):
-            continue
-        module = node.module or ""
-        imported_from = (
-            resolve_name(f"{'.' * node.level}{module}", package)
-            if node.level
-            else module
-        )
-        targets.add(imported_from)
-        targets.update(
-            f"{imported_from}.{alias.name}"
-            for alias in node.names
-            if alias.name != "*"
-        )
-    return targets
 
 
 def _store_importers(source_root: Path) -> list[str]:
@@ -50,7 +27,7 @@ def _store_importers(source_root: Path) -> list[str]:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         if any(
             name == "atoms.store" or name.startswith("atoms.store.")
-            for name in _resolved_imports(tree, package=package)
+            for name in resolved_imports(tree, package=package)
         ):
             offenders.append(str(path.relative_to(source_root)))
     return offenders
@@ -96,7 +73,7 @@ def _private_coordinator_importers(source_root: Path) -> list[str]:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         if any(
             name == private or name.startswith(f"{private}.")
-            for name in _resolved_imports(tree, package=package)
+            for name in resolved_imports(tree, package=package)
             for private in _PRIVATE_COORDINATOR_MODULES
         ):
             offenders.append(str(path.relative_to(source_root)))
@@ -193,7 +170,7 @@ def test_effect_modules_are_syscall_only_and_execution_ignores_dependencies():
         "atoms.coordinator.recover",
     }
     for path in sorted((SOURCE_ROOT / "coordinator" / "effects").glob("*.py")):
-        imports = _resolved_imports(
+        imports = resolved_imports(
             ast.parse(path.read_text(encoding="utf-8")),
             package="atoms.coordinator.effects",
         )

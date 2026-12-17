@@ -1,4 +1,5 @@
 import ast
+from importlib.util import resolve_name
 from pathlib import Path
 
 PYTEST_BUILTINS = {
@@ -198,3 +199,26 @@ def oserror_handler_discriminates(handler: ast.ExceptHandler) -> bool:
         for node in nodes
     )
     return delegates or errno_controls_branch
+
+
+def resolved_imports(tree: ast.Module, *, package: str) -> set[str]:
+    targets: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            targets.update(alias.name for alias in node.names)
+            continue
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        module = node.module or ""
+        imported_from = (
+            resolve_name(f"{'.' * node.level}{module}", package)
+            if node.level
+            else module
+        )
+        targets.add(imported_from)
+        targets.update(
+            f"{imported_from}.{alias.name}"
+            for alias in node.names
+            if alias.name != "*"
+        )
+    return targets

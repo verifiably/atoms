@@ -16,6 +16,7 @@ from atoms.fs.volume import CERTIFIED_ALLOWLIST
 from tests.architecture_support import (
     fixture_names,
     oserror_handler_discriminates,
+    resolved_imports,
     unregistered_test_arguments,
 )
 
@@ -121,33 +122,10 @@ def _core_package(source_path: Path) -> str:
     return ".".join(source_path.relative_to(source_root).parent.parts)
 
 
-def _resolved_imports(tree: ast.Module, *, package: str) -> set[str]:
-    targets: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            targets.update(alias.name for alias in node.names)
-            continue
-        if not isinstance(node, ast.ImportFrom):
-            continue
-        module = node.module or ""
-        imported_from = (
-            resolve_name(f"{'.' * node.level}{module}", package)
-            if node.level
-            else module
-        )
-        targets.add(imported_from)
-        targets.update(
-            f"{imported_from}.{alias.name}"
-            for alias in node.names
-            if alias.name != "*"
-        )
-    return targets
-
-
 def _imports_filesystem_layer(tree: ast.Module, *, package: str) -> bool:
     return any(
         target == "atoms.fs" or target.startswith("atoms.fs.")
-        for target in _resolved_imports(tree, package=package)
+        for target in resolved_imports(tree, package=package)
     )
 
 
@@ -185,7 +163,7 @@ def test_chain_never_imports_the_coordinator_or_store() -> None:
     modules = sorted(chain_root.rglob("*.py"))
     assert modules, "expected to find modules under atoms/chain"
     for source_path in modules:
-        imports = _resolved_imports(
+        imports = resolved_imports(
             ast.parse(source_path.read_text(encoding="utf-8")),
             package=_core_package(source_path),
         )
@@ -464,7 +442,7 @@ def test_the_production_bind_call_passes_the_certified_allowlist():
     allowlist = keywords["allowlist"]
     assert isinstance(allowlist, ast.Name)
     assert allowlist.id == "CERTIFIED_ALLOWLIST"
-    assert "atoms.fs.volume.CERTIFIED_ALLOWLIST" in _resolved_imports(
+    assert "atoms.fs.volume.CERTIFIED_ALLOWLIST" in resolved_imports(
         tree, package="atoms.coordinator"
     )
     assert len(CERTIFIED_ALLOWLIST.entries) == 2
@@ -541,7 +519,7 @@ FORBIDDEN_FOR_RESOLUTION = (
 def _imports_forbidden_resolution(tree: ast.Module, *, package: str) -> bool:
     return any(
         name.startswith(forbidden)
-        for name in _resolved_imports(tree, package=package)
+        for name in resolved_imports(tree, package=package)
         for forbidden in FORBIDDEN_FOR_RESOLUTION
     )
 
@@ -579,7 +557,7 @@ def test_observe_imports_only_the_recovery_model():
     re-exports `classify_recovery` and `authorize_recovery_step`, so a classifier is
     reachable through the package facade.
 
-    The scan reuses `_resolved_imports`, which already resolves plain `import`, aliased
+    The scan reuses `resolved_imports`, which already resolves plain `import`, aliased
     `from atoms.core import recovery`, and relative forms through `resolve_name`. A
     hand-rolled scanner over `node.module` alone would miss all three: `from atoms.core
     import recovery` names the parent package, and a relative import names nothing that
@@ -590,7 +568,7 @@ def test_observe_imports_only_the_recovery_model():
     permitted = "atoms.core.recovery.model"
     offenders = sorted(
         name
-        for name in _resolved_imports(tree, package="atoms.fs")
+        for name in resolved_imports(tree, package="atoms.fs")
         if name.startswith("atoms.core.recovery")
         and name != permitted
         and not name.startswith(f"{permitted}.")
@@ -864,7 +842,7 @@ def test_approval_modules_may_judge_a_specification(module_name):
 
 
 def _forbidden_pure_imports(module_name, tree):
-    imported = _resolved_imports(tree, package="atoms.fs")
+    imported = resolved_imports(tree, package="atoms.fs")
     forbidden = {
         name
         for name in imported
@@ -1121,7 +1099,7 @@ def test_only_the_coordinator_consumes_the_approved_spec():
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         _, package = _source_module(SOURCE_ROOT.parent, path)
-        if "atoms.fs.approval.ProjectApprovedSpec" in _resolved_imports(
+        if "atoms.fs.approval.ProjectApprovedSpec" in resolved_imports(
             tree, package=package
         ) or any(
             (isinstance(node, ast.Name) and node.id == "ProjectApprovedSpec")
