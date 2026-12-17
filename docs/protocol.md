@@ -76,11 +76,12 @@ Outcomes by state, where "refuses" means `PreconditionRefused`:
 | `register_root` | Accepts only an exact retry of its own registration | Refuses | Resumes its own interrupted registration; otherwise refuses | Registers | Refuses |
 | `migrate_root_to_lifecycle_v3` | Returns unchanged if already migrated; otherwise refuses | Refuses | Migrates version 2; otherwise refuses | Refuses | Refuses |
 
-- A **quiescent read** holds the existing metadata lock and runs no recovery. It requires a complete operation, no active transaction, no
-  `.#~chain/.#~stage`, and a registered chain. Otherwise `read_chain` and the copies refuse, and `read_path_state` returns `ReadNotAttempted` with the
-  quiescence prerequisite.
+- A **quiescent read** holds the existing metadata lock and runs no recovery. It requires a complete operation, no `.#~chain/.#~stage`, and a registered
+  chain. Otherwise `read_chain` and the copies refuse, and `read_path_state` returns `ReadNotAttempted` with the quiescence prerequisite. `read_chain` and
+  `read_path_state` treat an active transaction the same way. The copies do not check for one on a source that is not writable.
 - An active transaction on a root without a usable grant raises `ChainStateInvalid` in place of the outcome above: for `read_chain` when metadata-less or
-  mismatched, for `inspect_chain` when metadata-less, and for `read_path_state` in all three states that return the lifecycle prerequisite.
+  mismatched, for `inspect_chain` when metadata-less, and for `read_path_state` in all three states that return the lifecycle prerequisite. A version 2 store
+  is the exception: classification does not read its `active` row, so no command reports an active transaction there.
 - `inspect_chain` on a root that is not writable reports a staged registration extending the tip as pending.
 
 Lifecycle commands:
@@ -93,7 +94,9 @@ Lifecycle commands:
 - **`replicate_root(backend, source_root, source_metadata_root, dest_root, dest_metadata_root, storage)`** — copies a source at its captured tip into a
   fresh destination. The destination directory is published already holding its claim, then the operation advances `recorded -> source-snapshot-durable ->
   tree-durable -> complete`. The result is `READ_ONLY_UNSERVICEABLE` until `grant_read_serviceability` admits it. An occupied destination is refused
-  unless its claim or operation row matches the request. A retry raises `SourceSnapshotMoved` if the source tip moved before its snapshot was recorded.
+  unless its claim or operation row matches the request. A retry
+  needs the source until the destination holds every entry of the snapshot. Until then, even after `source-snapshot-durable`, a source tip that has moved
+  raises `SourceSnapshotMoved`.
 - **`grant_read_serviceability(backend, root, metadata_root, storage)`** — requires no claim, no `.#~chain/.#~stage`, and a well-formed registered
   chain. It moves a completed replica to `READ_ONLY_SERVICEABLE`, or creates a store for a metadata-less tree with `origin = "read-serviceability"`. The
   grant admits the structure of the chain. It does not compare project files with any recorded state.
@@ -102,8 +105,9 @@ Lifecycle commands:
   destination holds: the claim alone before the store is stamped, or the operation row at any phase before `complete`. A metadata-less destination without
   a claim and a completed fork both have no pending operation, so resuming either raises `RootOperationMismatch`. So does a claim that
   disagrees with the row, or a pending operation that is not a fork. A mismatched or version 2 destination refuses.
-- **`migrate_root_to_lifecycle_v3`** — upgrades a quiescent `user_version = 2` store to `SCHEMA_VERSION = 3` (`origin = "migration-v2"`, `state =
-  "writable"`) after verifying a well-formed registered `.#~chain/` with no pending staged registration.
+- **`migrate_root_to_lifecycle_v3`** — upgrades a `user_version = 2` store to `SCHEMA_VERSION = 3` (`origin = "migration-v2"`, `state =
+  "writable"`) after verifying a well-formed registered `.#~chain/` with no pending staged registration. It does
+  not check for an active transaction. The next recovering lease resolves one.
 
 A fork may bind its source snapshot to a required set of states under a
 project-relative prefix. `required_prefix` uses the same canonical relative
@@ -309,9 +313,9 @@ not listed halts.
 | `delete_path` | `STARTED`, `UNDO_STARTED` | Target `pre`, tombstone absent | No filesystem change |
 | `move_no_clobber` | `STARTED`, `DONE`, `UNDO_STARTED` | Source absent; destination and anchor one inode holding `source_pre` | Move the destination back, remove the anchor |
 | `move_no_clobber` | `STARTED`, `UNDO_STARTED` | Source `source_pre`, destination absent; anchor absent or the same inode | Remove any anchor |
-| `move_no_clobber` | `STARTED`, `UNDO_STARTED` | Source, destination, and anchor all one inode | Remove the destination and the anchor |
+| `move_no_clobber` | `STARTED`, `UNDO_STARTED` | Source, destination, and anchor all one inode holding `source_pre` | Remove the destination and the anchor |
 | `move_no_clobber` | `STARTED`, `UNDO_STARTED` | Source and destination absent, anchor `source_pre` | Link the source from the anchor, remove the anchor |
-| `move_no_clobber` | `STARTED`, `UNDO_STARTED` | Source and anchor one inode, destination external | Remove the anchor, preserve the destination |
+| `move_no_clobber` | `STARTED`, `UNDO_STARTED` | Source and anchor one inode holding `source_pre`, destination external | Remove the anchor, preserve the destination |
 | `create_directory` | `STARTED`, `UNDO_STARTED` | Target absent; work directory absent or attributable | Remove any work directory |
 | `create_directory` | `STARTED`, `DONE`, `UNDO_STARTED` | Target `post` and empty, work directory absent | Remove the target |
 | `create_directory` | `STARTED`, `UNDO_STARTED` | Target `post`, work directory the same inode | Remove both |
@@ -323,8 +327,11 @@ replacement has equal `pre` and `post`, the target must equal that state and rol
 
 Recovery distinguishes four outcomes for evidence it did not expect:
 
-- **Preservation** leaves another writer's bytes at the target and continues. The transaction still settles `"rolled-back"`, with `rollback_result`
-  `external_drift_preserved` instead of `restored`.
+- **Preservation** leaves another writer's bytes at the target and continues. An uninterrupted recovery then settles `"rolled-back"`, with
+  `rollback_result` `external_drift_preserved` instead of `restored`. Known gap: the journal does not record
+  that a target was preserved. If recovery is interrupted after a started effect enters `UNDO_STARTED` and before `ROLLED_BACK` is stored, the next
+  recovery can halt on the preserved target. For a `create_directory` whose preserved target is an empty directory with the effect's own mode, it can
+  instead remove that directory. A preserved `PENDING` effect is not affected.
 - **Refusal** (`PreconditionRefused`, `ProjectApprovalRefused`, `PendingUnresolved`) declines a request. It records no halt.
 - **Halt** (`TransactionHalted`) freezes the transaction because its effects cannot be attributed safely.
 - **Invalidation** (`ChainStateInvalid`, `MetadataStoreInvalid`) means the chain or store cannot be trusted. It writes no halt row and attempts no
@@ -332,8 +339,8 @@ Recovery distinguishes four outcomes for evidence it did not expect:
 
 ### Plan execution and halts
 
-`run_plan` persists each journal and state step in its own store transaction. Before each filesystem mutation it observes the snapshot again and
-authorizes the step against it. `DetachActive` first makes the matching `SettledEntry` durable and records `settlement_digest`, then clears `active`.
+`run_plan` persists each journal and state step in its own store transaction. Before each filesystem mutation it observes that effect's own paths
+and scratch entry again and authorizes the step against them. Drift on another effect's path does not stop the step. `DetachActive` first makes the matching `SettledEntry` durable and records `settlement_digest`, then clears `active`.
 
 A transaction can halt in two ways, and each is persisted before it is raised:
 

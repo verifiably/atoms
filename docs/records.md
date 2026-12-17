@@ -107,7 +107,9 @@ constraints above:
 - Two declared paths, or two effect IDs, that collide after NFC normalization, casefolding, and a
   second NFC normalization. `README.txt` and `readme.txt` cannot appear in one spec, and neither
   can effects `A` and `a`.
-- A surface that declares an entry beneath a path it declares as absent, a file, or a symlink.
+- A surface that declares a present entry beneath a path it declares as absent, a file, or a
+  symlink. The descendant may appear only as absent, as it does in the initial surface of a spec
+  that creates `d` and then `d/x`.
 
 The mode rules bind only those `post` fields. A preimage, a `DeletePath` or `MoveNoClobber` source,
 and a state read from disk may have any mode in `0..0o7777`. `ensure_files` applies the path and
@@ -253,13 +255,14 @@ mode, an unknown `user_version`, or missing/extra tables, columns, or triggers r
 
 ### Recorded evidence
 
-These columns hold JSON documents. Each is validated where the table says, and a fault found while
-loading a record raises `MetadataStoreInvalid`.
+These columns hold JSON documents, each validated where the table says. A fault found while loading
+a transaction record or parsing a snapshot raises `MetadataStoreInvalid`.
 
 | Column | Versioned by | Read and checked by |
 |---|---|---|
-| `root_operation.request_json` | `domain` `atoms.root-operation.v1` | Byte comparison with the caller's or the claim's request. The claim decoder verifies the hash, canonical form, and exact fields. |
-| `root_operation.source_snapshot_json`, `destination_snapshot_json` | `domain` `atoms.root-snapshot.v1` | `parse_snapshot` (`atoms.coordinator.lifecycle`), when a copy resumes or finishes |
+| `root_operation.request_json` | `domain` `atoms.root-operation.v1` | Byte comparison with the request a command builds, or with the claim's. |
+| `root_operation.source_snapshot_json` | `domain` `atoms.root-snapshot.v1` | `parse_snapshot` (`atoms.coordinator.lifecycle`), when a copy resumes or finishes |
+| `root_operation.destination_snapshot_json` | `domain` `atoms.root-snapshot.v1` | Never parsed. Finishing a registration or a copy compares it byte for byte with a new snapshot of the tree, and a difference raises `RootOperationInvalid`. |
 | `transaction_record.approval_evidence` | Unversioned | `atoms.fs.approval`, on every record load |
 | `transaction_record.halt_diagnostic` | Unversioned | `atoms.store.records`, on every record load |
 | `transaction_record.assembly_halt` | Unversioned | `atoms.core.assembly`, on every record load |
@@ -269,17 +272,21 @@ the 64-hex SHA-256 of the exact `request_json` bytes, without a prefix. A regist
 `domain`, `kind`, `project_root`, `metadata_root`, `storage_profile`, `genesis_payload_b64`, and
 `registered_surface`. A replicate request holds `domain`, `kind`, `source_root`,
 `source_metadata_root`, `dest_root`, `dest_metadata_root`, `storage_profile`, and `source_head`. A
-fork request holds the same roots and profile with `expected_source_head`, `genesis_payload_b64`,
+fork request holds the same roots and profile, with `expected_source_head`, `genesis_payload_b64`,
 `surface_paths` (an array or `null`), and `dest_overrides` (`path`, `payload_b64`, `mode`). A
-checked fork adds `required_prefix` and `required_states`. A retry must produce identical bytes, or
-it raises `RootOperationMismatch`. Loading a `root_operation` row checks only column types and hex
-forms: it neither parses `request_json` nor recomputes `request_hash`.
+checked fork adds `required_prefix` and `required_states`. `storage_profile` is an object holding
+only `profile_id`. A retry must produce identical bytes, or it raises `RootOperationMismatch`. That
+comparison is what enforces the fields and the domain. The claim decoder checks the exact fields of
+the claim itself, but for the request inside it only the hash and the canonical form. Loading a
+`root_operation` row checks only column types and hex forms: it neither parses `request_json` nor
+recomputes `request_hash`.
 
 **Root snapshot.** An object with `domain`, `chain_head`, and `entries`, an array of
-`[path, state_json]` pairs sorted by path in the chain's state encoding. It omits `.#~root-claim`,
-and the source snapshot of a fork also omits `.#~chain/`. Parsing checks canonical bytes, the
-domain, and the shape of `entries`. It does not reject extra top-level fields, and each state is
-checked only when a copy uses it.
+`[path, state_json]` pairs sorted by path in the chain's state encoding. A register operation stores
+only a destination snapshot. A snapshot omits `.#~root-claim`, and the source snapshot of a fork
+also omits `.#~chain/`. Parsing a source snapshot checks canonical bytes, the domain, and the shape
+of `entries`. It does not reject extra top-level fields, and each state is checked only when a copy
+uses it.
 
 **Approval evidence.** Records the directory topology that approval examined, so that recovery can
 detect a change:
@@ -303,9 +310,11 @@ detect a change:
 - `effect_id` (or `null`), `paths`, `expected`, and `observed` name the disputed evidence. Each
   observation has `slot` (`persistent:<path>` or `scratch:<effect_id>:<role>`), `state`,
   `has_unmodeled_child`, and `file_build_relation` (`exact`, `strict_prefix`, `diverged`, or
-  `null`). A `state` uses `kind` with typed values, and may also be `unrecognized`, `contended`, or
-  `inaccessible`.
-- `identity_relations` lists `left_slot`, `right_slot`, and `relation` (`same` or `different`).
+  `null`). A `state` uses `kind` with typed values: `mode` and `byte_len` are integers, and
+  `content_hash` keeps its `sha256:` prefix. Its `kind` may also be `unrecognized` (with
+  `st_mode`), `contended`, or `inaccessible`.
+- `identity_relations` lists `left_slot`, `right_slot`, and `relation` (`same` or `different`). Each
+  slot here is a slot name from above with an `expected:` or `observed:` prefix.
 - `reason` is one of `journal_topology_invalid`, `commit_decision_conflict`,
   `active_binding_missing`, `effect_tuple_unattributable`, `directory_not_empty`,
   `committed_surface_mismatch`, `plan_precondition_changed`, or `mutation_denied`.
@@ -317,9 +326,17 @@ documents here, it accepts JSON that is not in canonical form.
 
 **Assembly halt.** Holds `txid`, `reason` (`approval-evidence-mismatch`), `expected` (the record's
 `approval_evidence`), `operator_action` (`restore-approved-topology`), and a non-empty `findings`
-array. Each finding has `path`, `kind`, and `observed` facts. The kinds are `node-missing`,
-`wrong-entry-kind`, `mount-boundary`, `access-denied`, `identity-changed`, `constraints-changed`,
-`mount-changed`, and `work-root-changed`. `state` keeps its earlier value.
+array. Each finding has `path`, `kind`, and `observed`, an array of `[key, value]` string pairs. The
+record's `state` keeps its earlier value. The kind fixes the keys:
+
+| Finding kind | Keys in `observed` |
+|---|---|
+| `node-missing`, `mount-boundary`, `access-denied` | None |
+| `wrong-entry-kind` | `observed_kind` (`file`, `symlink`, or `other`) |
+| `identity-changed` | `st_dev`, `st_ino` |
+| `constraints-changed` | `lookup_proof`, `name_max` |
+| `mount-changed` | `mount_id` |
+| `work-root-changed` | `work_base` (`present` or `absent`) |
 
 ### Store invariants
 
