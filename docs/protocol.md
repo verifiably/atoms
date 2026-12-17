@@ -328,15 +328,23 @@ replacement has equal `pre` and `post`, the target must equal that state and rol
 Recovery distinguishes four outcomes for evidence it did not expect:
 
 - **Preservation** leaves another writer's bytes at the target and continues. An uninterrupted recovery then settles `"rolled-back"`, with
-  `rollback_result` `external_drift_preserved` instead of `restored`. Known gap: the journal does not record
-  that a target was preserved. If recovery is interrupted after a started effect enters `UNDO_STARTED` and before `ROLLED_BACK` is stored, the next
-  recovery can halt on the preserved target. If the target also equals the effect's own postimage (a `create_file_no_clobber` file with the same content
-  and mode, or an empty `create_directory` directory with the same mode), it can instead remove that target as its own creation and record `restored`. A
-  preserved `PENDING` effect is not affected.
+  `rollback_result` `external_drift_preserved` instead of `restored`.
 - **Refusal** (`PreconditionRefused`, `ProjectApprovalRefused`, `PendingUnresolved`) declines a request. It records no halt.
 - **Halt** (`TransactionHalted`) freezes the transaction because its effects cannot be attributed safely.
 - **Invalidation** (`ChainStateInvalid`, `MetadataStoreInvalid`) means the chain or store cannot be trusted. It writes no halt row and attempts no
   rollback. A missing or corrupt blob file is in this class.
+
+Known gaps in a rollback that is itself interrupted:
+
+- The journal does not record that a target was preserved. If recovery stops after the preserving effect enters `UNDO_STARTED` and before `ROLLED_BACK` is
+  stored, the next recovery can halt on the preserved target. If the target also equals the effect's own postimage (a `create_file_no_clobber` file with
+  the same content and mode, or an empty `create_directory` directory with the same mode), it can instead remove that target as its own creation and
+  record `restored`.
+- If recovery stops while an effect is `UNDO_STARTED` and the next effect is still `PENDING`, the next recovery halts with `journal_topology_invalid`,
+  whether or not anything was preserved.
+
+Known gap in `rollback_result`: `external_drift_preserved` does not prove that another writer changed a path. Recovery also records it when an effect was
+`STARTED` without changing its target and a later `PENDING` effect uses the same path.
 
 ### Plan execution and halts
 
