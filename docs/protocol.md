@@ -45,12 +45,12 @@ returned by `read_lifecycle_state`:
 
 Lifecycle commands:
 
-- **`register_root(backend, project_root, metadata_root, storage, genesis_payload, surface_paths)`** — requires a fresh root without `.#~root-claim` or
-  `.#~chain/`; writes `.#~root-claim`, records a `register` `root_operation`, captures the initial baseline for `surface_paths`, publishes
+- **`register_root(backend, project_root, metadata_root, storage, genesis_payload, registered_surface)`** — on a fresh registration,
+  writes `.#~root-claim`, records a `register` `root_operation`, captures the initial baseline for `registered_surface`, publishes
   `GenesisEntry(genesis_payload, baseline)` in `.#~chain/`, inserts `root_lifecycle` (`state = "writable"`, `origin = "register"`), and removes
   `.#~root-claim`.
-- **`replicate_root(backend, source_root, source_metadata_root, dest_root, dest_metadata_root, storage, *, source_head)`** — copies a quiescent `WRITABLE` or
-  `READ_ONLY_SERVICEABLE` source root at `source_head` into a fresh destination via a four-phase `root_operation` (`recorded -> source-snapshot-durable ->
+- **`replicate_root(backend, source_root, source_metadata_root, dest_root, dest_metadata_root, storage)`** — copies a quiescent `WRITABLE` or
+  `READ_ONLY_SERVICEABLE` source at its captured tip into a fresh destination via a four-phase `root_operation` (`recorded -> source-snapshot-durable ->
   tree-durable -> complete`), removing `.#~root-claim` and leaving the destination in `READ_ONLY_UNSERVICEABLE` until `grant_read_serviceability` transitions
   it to `READ_ONLY_SERVICEABLE`.
 - **`fork_root` / `resume_fork_root` / `read_pending_fork_operation`** — clones a quiescent source root into a new `WRITABLE` root (`origin = "fork"`) with a
@@ -100,50 +100,50 @@ compile_spec(spec)
   -> admit(lease, compiled) [new_txid() + approve_for_project up to SCRATCH_ATTEMPTS = 3]
   -> create_workspace + capture_initial_surface (verify initial_surface & stage preimages)
   -> prepare_transaction (promote_staging + SQLite prepared/uncommitted + active row)
-  -> append_registered (.#~chain/<reg_sha256>) + SQLite applying (registration_digest)
-  -> apply_effects (per effect: JournalState.STARTED -> mutate -> JournalState.DONE)
-     + SQLite applied + verify_prepared_postimages
+  -> append_entry (RegisteredEntry) + SQLite applying (registration_digest)
+  -> for each effect (JournalState.STARTED -> mutate -> JournalState.DONE)
+     + SQLite applied + verify_committed_surface
   -> finalize_commit:
        1. SQLite atomic CommitDecision.COMMITTED + TransactionState.COMMITTED
-       2. append_settled (.#~chain/<settle_sha256>, ChainOutcome.COMMITTED)
-       3. SQLite persist_settlement_digest
-       4. observe recovery snapshot -> run_plan (post-commit scratch cleanup + detach_active)
+       2. append_entry (SettledEntry, ChainOutcome.COMMITTED)
+       3. SQLite set_settlement_digest
+       4. observe recovery snapshot -> run_plan (post-commit scratch cleanup + DetachActive)
 ```
 
 1. **Compilation (`compile_spec`)** — validates `TransactionSpec` (`schema_version == 2`, identifiers, digests, exact surface coverage of touched paths,
    `dependencies` respecting `spec.effects` order `order[before] < order[after]`, and exact per-path timeline transitions from `initial_surface` to
    `final_surface`), producing a `CompiledSpec`.
-2. **Lease entry and recovery (`_writable_recovery_lease`)** — certifies the volume and SQLite-WAL probe, acquires `<metadata_root>/lock`, verifies
-   `LifecycleState.WRITABLE`, and runs `resolve(binding, store)` so any prior interrupted transaction is settled before new work is considered.
+2. **Lease entry and recovery (`_writable_recovery_lease`)** — acquires `<metadata_root>/lock`, verifies `LifecycleState.WRITABLE`,
+   binds the volume and store, and runs `resolve(binding, store)` so any prior interrupted transaction is settled before new work is considered.
 3. **Chain gate (`_registered_root`, `_require_no_pending`, `_require_admissible_fulfills`)** — reads and validates `.#~chain/`, refuses with
    `PendingUnresolved` if any `RegisteredEntry` is unsettled, and verifies that `spec.fulfills` (if set) names an existing `IntentEntry` in `.#~chain/` not
    already fulfilled by a committed settlement.
 4. **Admission and scratch approval (`admit`)** — mints `txid = new_txid()` (`secrets.token_hex(16)`) and calls `approve_for_project(compiled,
-   ProjectContext(binding, txid))` up to `SCRATCH_ATTEMPTS = 3` times, verifying that all parent directories exist and are non-casefold, no
+   ProjectContext(binding, txid))` up to `SCRATCH_ATTEMPTS = 3` times, verifying that parents exist or are planned and non-casefold, no
    `.#~<txid>.<effect_id>.<role>` scratch leaf collides on disk, and all required backend capabilities are present (`ProjectApprovedSpec`).
    Fresh project approval raises `ProjectApprovalRefused` if a declared path resolves to a regular file with more than one link, using the same descriptor
    observation for kind, identity, and link count.
 5. **Coherent capture (`capture_initial_surface`)** — creates `staging/<txid>/` and `work/<txid>/` under `metadata_root` (`create_workspace`), captures every
    path in `initial_surface` without following symlinks, verifies exact `PathState` equality against `initial_surface` (raising `PreconditionRefused` on
-   mismatch), stages regular-file preimages into `staging/<txid>/`, and stages caller-supplied `PayloadSource` streams into per-effect `.staging` leaves
+   mismatch), stages regular-file preimages into `staging/<txid>/`, and stages caller-supplied `PayloadSource` streams by digest in the same directory
    (raising `ProtocolError` if `PayloadSource.open` raises `KeyError`). It independently checks the opened regular file's link count and raises
    `PreconditionRefused` before durable preparation if the count exceeds one. The check includes traversal blockers and files whose digest was already staged.
 6. **Preparation (`prepare_transaction`)** — promotes staged preimage blobs from `staging/<txid>/` into `<metadata_root>/blobs/sha256/<hex>`
    (`promote_staging`) and commits `transaction_record` (`TransactionState.PREPARED`, `CommitDecision.UNCOMMITTED`), `effect` rows (`JournalState.PENDING`),
    `blob` rows, and the singleton `active` row in one `atoms.db` transaction.
-7. **Chain registration (`append_registered` + `persist_applying`)** — appends `RegisteredEntry` to `.#~chain/` with `previous` set to the current chain tip
+7. **Chain registration (`append_entry` and store writes)** — appends `RegisteredEntry` to `.#~chain/` with `previous` set to the current chain tip
    and persists `registration_digest` and `TransactionState.APPLYING` in `atoms.db`.
-8. **Effect execution and postimage verification (`apply_effects` + `verify_prepared_postimages`)** — for each effect in `spec.effects` order, persists
-   `JournalState.STARTED`, executes the forward filesystem mutation (applying `exchange`, `transfer_noclobber`, `link_anchor`, `mkdir_leaf`, or `unlink_child`
+8. **Effect execution and postimage verification (`_apply_effect` and `verify_committed_surface`)** — for each effect in `spec.effects` order, persists
+   `JournalState.STARTED`, executes the forward filesystem mutation (applying `exchange`, `transfer_noclobber`, `link_anchor`, `mkdir_child`, or `unlink_child`
    with parent directory `fsync`), and persists `JournalState.DONE`. Once all effects reach `DONE`, persists `TransactionState.APPLIED` and verifies
-   postimages (`verify_prepared_postimages`, raising `EffectMismatch` on any discrepancy).
+   postimages (`verify_committed_surface`, raising `EffectMismatch` on any discrepancy).
 9. **Commit finalization (`finalize_commit`)** — (a) atomically persists `CommitDecision.COMMITTED` and `TransactionState.COMMITTED` in one `atoms.db`
    transaction (the durable commit point); (b) appends `SettledEntry(outcome=ChainOutcome.COMMITTED)` to `.#~chain/`; (c) persists `settlement_digest` in
    `atoms.db`; (d) observes a recovery snapshot and runs `run_plan(lease, approved, table, classify_recovery(snapshot))` to remove anchors/tombstones/work
    directories and detach `active` (raising `TransactionHalted` on `HaltPlan`), returning `TransactionOutcome(txid, outcome, registration, settlement,
    final_states)`.
-10. **Caught execution rollback (`_roll_back`)** — if any exception other than `ChainStateInvalid` or `MetadataStoreInvalid` is raised after
-    `prepare_transaction` and before `CommitDecision.COMMITTED`, `_roll_back` reconciles chain registration, observes a recovery snapshot, and runs
+10. **Caught execution rollback (`_roll_back`)** — on failure from registration through verification (except chain or store corruption
+    and SQLite integrity errors), `_roll_back` reconciles chain registration, observes a recovery snapshot, and runs
     `run_plan(lease, approved, table, classify_recovery(snapshot))`. That plan persists `TransactionState.ROLLING_BACK`, executes reverse undo transforms and
     scratch removals, persists `TransactionState.ROLLED_BACK`, appends `SettledEntry(outcome=ChainOutcome.ROLLED_BACK)` and persists `settlement_digest` during
     `DetachActive`, and clears `active`. `_roll_back` then re-raises the caught exception (translating `EffectMismatch` to `PreconditionRefused`, or raising
@@ -222,46 +222,45 @@ to the command:
    the live `PathState` and inode identity (`(dev, ino)`) of every effect target path, source path, and `.#~<txid>.<effect_id>.<role>` scratch path, together
    with preimage availability in `<metadata_root>/blobs/sha256/`. Recovery evaluates engine-created hardlink anchors as part of the live effect tuple.
    Recovery approval and snapshot observation can inspect a regular file while its anchor exists.
-4. **Pure classification (`classify_recovery` in `atoms.core.recovery.classify`)** — maps the observed `RecoverySnapshot` and each effect's `(JournalState, live tuple)` against the per-effect recovery state tables:
+4. **Pure classification (`classify_recovery` in `atoms.core.recovery.classifier`)** — maps the observed `RecoverySnapshot` and each effect's `(JournalState, live tuple)` against the per-effect recovery state tables:
    - If `committed == CommitDecision.COMMITTED`, classification produces forward cleanup steps (`RemoveScratch` for remaining anchors/tombstones/work slots, transition to `COMMITTED` if needed, and `DetachActive`).
    - If `committed == CommitDecision.UNCOMMITTED`, classification produces reverse rollback steps (`TransitionTransactionState(ROLLING_BACK)`, per-effect `TransformEffectTuple` / `RemoveScratch` in reverse order, `TransitionTransactionState(ROLLED_BACK)`, and `DetachActive`).
    - If any effect tuple does not match an attributable pre-step, in-flight, or post-step state (or a required preimage blob is corrupt or missing), `classify_recovery` returns `HaltPlan(reason, diagnostic)`.
 
 | `EffectVariant` | `JournalState` | Attributable live tuple states (`atoms.core.recovery.variants`) | Rollback / post-commit action |
 | ---|---|---|--- |
-| `replace_file` | `PENDING` / `STARTED` / `DONE` | Target at `pre` (with `.staging` holding `post`) or target swapped to `post` with `.#~<txid>.<id>.staging` holding `pre`. | Rollback swaps `.staging` back via `RENAME_EXCHANGE` (or restores from preimage blob) and removes `.staging`; post-commit removes `.staging`. |
+| `replace_file` | `PENDING` / `STARTED` / `DONE` | Target at `pre` (with `.staging` holding `post`) or target swapped to `post` with `.#~<txid>.<id>.staging` holding `pre`. | Rollback swaps `.staging` back via `RENAME_EXCHANGE` and removes `.staging`; post-commit removes `.staging`. |
 | `create_file_no_clobber` | `PENDING` / `STARTED` / `DONE` | Target `ABSENT` (with `.staging` absent or holding `post`) or target at `post` (`FileState`). | Rollback transfers target back to `.staging` and removes `.staging`; post-commit removes `.staging`. |
 | `delete_path` | `PENDING` / `STARTED` / `DONE` | Target at `pre` with `.tombstone` absent, or target `ABSENT` with `.tombstone` holding `pre`. | Rollback transfers `.tombstone` back to the target; post-commit removes `.tombstone`. |
 | `move_no_clobber` | `PENDING` / `STARTED` / `DONE` | `source` at `source_pre` and `destination` `ABSENT`, or `source` `ABSENT` and `destination` at `source_pre` with `.anchor` retained. | Rollback moves `destination` or links `.anchor` back to `source` and removes `.anchor`; post-commit removes `.anchor`. |
-| `create_directory` | `PENDING` / `STARTED` / `DONE` | Target `ABSENT` or empty `DirectoryState(mode)` with `work/<txid>/.#~<txid>.<id>.work` slot. | Rollback moves empty target directory into `.work` and `rmdir`s it; post-commit removes `.work`. |
+| `create_directory` | `PENDING` / `STARTED` / `DONE` | Target `ABSENT` or empty `DirectoryState(mode)` with `work/<txid>/.#~<txid>.<id>.work` slot. | Rollback removes an attributable empty target with `rmdir_child` and cleans remaining work slots. |
 
 5. **Plan execution (`run_plan`)** — if classification returns `HaltPlan`, `run_plan` persists `TransactionState.HALTED` and `halt_diagnostic` in `atoms.db`
    (keeping `active` attached) and raises `TransactionHalted`. Otherwise `run_plan` executes `persist_plan_prefix` (`atoms.coordinator.transitions`,
    persisting leading `TransitionEffectState` and `TransitionTransactionState` steps into `effect` and `transaction_record`), runs each authorized
    `TransformEffectTuple` and `RemoveScratch` mutation idempotently, and at `DetachActive` ensures the matching `SettledEntry` (`COMMITTED` or `ROLLED_BACK`)
-   is durable in `.#~chain/` and `settlement_digest` is recorded before deleting the `active` row and removing `staging/<txid>/` and `work/<txid>/`.
+   is durable in `.#~chain/` and `settlement_digest` is recorded before clearing `active`.
 
 ## Inspection and reads
 
-Read and inspection commands in `atoms.coordinator.commands` never mutate project files, though `_recovery_lease` and `_writable_recovery_lease` commands
-finish recovering an interrupted transaction on entry:
+On writable roots, reads and inspections that run recovery can change project files
+and append chain entries before returning.
 
 - **`read_chain(backend, project_root, metadata_root, storage) -> ChainView`** — on a `WRITABLE` root, enters `_recovery_lease` and returns
-  `ChainView(genesis_digest, entries, tip)` (`atoms.chain.read`); on a `READ_ONLY_SERVICEABLE` root, validates and returns the quiescent chain view.
-- **`inspect_chain(backend, project_root, metadata_root, storage) -> ChainInspection`** — enters `_project_lease` (after verifying lifecycle state) and
-  returns `WellFormedChain(genesis_digest, entries, tip, pending, fulfilled_intents)` or `MalformedChain(defect)` (`atoms.chain.inspect`).
+  `ChainView(genesis_digest, entries, tip)` (`atoms.coordinator.commands`); on a `READ_ONLY_SERVICEABLE` root, validates and returns the quiescent chain view.
+- **`inspect_chain(backend, project_root, metadata_root, storage) -> ChainInspection`** — on writable roots, inspects first. Unless malformed, it runs recovery
+  and inspects again. Returns `WellFormedChain(genesis_digest, entries, tip, pending)`, `MalformedChain(defect)` or `AbsentChain`.
 - **`inspect_chain_detached(backend, project_root) -> ChainInspection`** — inspects `<project_root>/.#~chain/` directly without opening `metadata_root` or
   acquiring a project lock.
 - **`capture_states(backend, root, paths) -> tuple[tuple[str, PathState], ...]`** — takes a 3-argument `(backend, root, paths)` call (where `paths` is a
   duplicate-free `tuple[str, ...]`) without acquiring a metadata lease, and returns `(path, PathState)` pairs in the caller's tuple order.
-- **`read_path_state(backend, project_root, metadata_root, storage, path) -> PathReadResult`** — inspects root lifecycle and recovery state before returning
-  `PathObserved(state)` (when the root is resolved and no unsettled registration touches `path`), `ReadNotAttempted(reason, lifecycle_state, detail)` (when
-  the root or path cannot be resolved or recovery is halted), or `ReadUnestablished(reason, detail)` (when an unsettled registration touches `path` or an
-   ancestor). A successful read can report a `FileState` for a regular file with more than one link.
+- **`read_path_state(backend, project_root, metadata_root, storage, path) -> PathReadResult`** — returns `PathObserved(state)`, `ReadNotAttempted`
+  for a failed read prerequisite, or `ReadUnestablished` for an unrepresentable entry or routine I/O failure. Recovery halts propagate.
+  A successful read can report a `FileState` for a regular file with more than one link.
 - **`read_preimage(backend, project_root, metadata_root, storage, txid, path, *, max_bytes) -> bytes`** — enters `_writable_recovery_lease`, looks up the
   settled (`COMMITTED` or `ROLLED_BACK`) `transaction_record` and `RegisteredEntry` for `txid`, verifies that `path` was a regular `FileState` in the
   registered `initial_surface` with `byte_len <= max_bytes`, reads and verifies the content-addressed blob from `<metadata_root>/blobs/sha256/<digest>`, and
-  returns its raw `bytes` (raising `PreconditionRefused` if `txid`, `path`, or the blob is unavailable or exceeds `max_bytes`).
+  returns its bytes. Unavailable history or excess length raises `PreconditionRefused`. A missing or corrupt indexed blob raises `MetadataStoreInvalid`.
 
 ## Failure
 
@@ -271,9 +270,9 @@ All domain errors inherit from `AtomsError` (`atoms.core.errors`):
 | ---|---|--- |
 | `ProtocolError` | `atoms.core.errors` | Caller violated a synchronous API contract: passed non-exact argument types, omitted a required `PayloadSource` digest (`KeyError`), attempted a nested store write transaction, or passed an unapproved or mismatched `ProjectApprovedSpec`. |
 | `SpecValidationError` | `atoms.core.errors` | Malformed `TransactionSpec`, invalid relative path or identifier, non-canonical digest/mode, surface coverage mismatch, or dependency ordering violation during `compile_spec`. Raised before acquiring a project lease. |
-| `CapabilityUnavailable` | `atoms.core.errors` | Volume tuple is not in `CERTIFIED_ALLOWLIST`, SQLite-WAL probe fails, casefold directory flag (`FS_CASEFOLD_FL`) is detected, or required `Capability` is missing. Raised before any project mutation. |
-| `ProjectApprovalRefused` | `atoms.core.errors` | Target parent directory is missing or not a directory, a symlink or mount boundary is crossed during anchored traversal, a regular file has `st_nlink > 1`, or scratch leaf allocation fails after `SCRATCH_ATTEMPTS = 3`. Raised before `prepare_transaction`. |
-| `PreconditionRefused` | `atoms.core.errors` | Root lifecycle state or `(machine_id, root_path)` binding refuses the operation (including subclasses `RootOperationMismatch` and `SourceSnapshotMoved` in `atoms.coordinator.lifecycle`; note `RootOperationInvalid` subclasses `AtomsError` directly when on-disk root-operation state is malformed), live `PathState` mismatches `initial_surface`, initial-surface capture observes a regular file with `st_nlink > 1`, `read_preimage` cannot serve a requested preimage, or `verify_prepared_postimages` detects an `EffectMismatch` (after `_roll_back` settles `ROLLED_BACK`). |
+| `CapabilityUnavailable` | `atoms.core.errors` | Volume tuple is not in `CERTIFIED_ALLOWLIST`, SQLite-WAL probe fails, or a required `Capability` is missing. The transaction cannot proceed. |
+| `ProjectApprovalRefused` | `atoms.core.errors` | Approval encounters an unplanned missing parent, a non-directory parent, a symlink, mount boundary or casefold directory during traversal, or a regular file with `st_nlink > 1`. Raised before `prepare_transaction`. |
+| `PreconditionRefused` | `atoms.core.errors` | Root lifecycle state or `(machine_id, root_path)` binding refuses the operation (including subclasses `RootOperationMismatch` and `SourceSnapshotMoved` in `atoms.coordinator.lifecycle`; note `RootOperationInvalid` subclasses `AtomsError` directly when on-disk root-operation state is malformed), admission exhausts three txid attempts, live `PathState` mismatches `initial_surface`, initial-surface capture observes a regular file with `st_nlink > 1`, `read_preimage` cannot serve a requested preimage, or `verify_committed_surface` detects an `EffectMismatch` (after `_roll_back` settles `ROLLED_BACK`). |
 | `PendingUnresolved` | `atoms.chain.errors` | `.#~chain/` contains an unsettled `RegisteredEntry` that recovery could not resolve. Refuses new transactions and intents. |
 | `TransactionHalted` | `atoms.core.errors` | Recovery classification returned `HaltPlan` because on-disk state or blob integrity violated the recovery state table. Persists `TransactionState.HALTED` and `halt_diagnostic` in `atoms.db` with `active` still attached; subsequent lease entries fail closed with `TransactionHalted` until administrative repair. |
 | `MetadataStoreInvalid` | `atoms.store.errors` | `atoms.db` fails SQLite header, pragma, schema (`SCHEMA_VERSION = 3`), foreign-key, or row-decode validation. Propagates immediately without attempting rollback. |

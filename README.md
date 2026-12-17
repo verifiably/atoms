@@ -22,11 +22,10 @@ Part of **[verifiably](https://github.com/verifiably/docs/blob/main/overview.md)
 pip install verifiably-atoms
 ```
 
-Linux is complete; macOS fills in capability by capability (the macOS backend is not yet built). Every
-mount is probed for the capabilities it supports (`atomic_exchange`,
-`noclobber_transfer`, `durable_publish`, …) and only the effects it cannot satisfy are
-refused; the crash-certified configurations are the `CERTIFIED_ALLOWLIST`, and every
-other tuple fails closed.
+Linux is supported. A macOS backend is planned. Only volumes matching
+`CERTIFIED_ALLOWLIST` proceed to capability probes (`atomic_exchange`,
+`noclobber_transfer`, `durable_publish`, …). The engine refuses a transaction if a required
+capability is missing.
 
 ## Usage
 

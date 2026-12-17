@@ -5,25 +5,24 @@ Type: standard; document types 1. Version: 1. Platform capability backends (`ato
 ## Capabilities
 
 The coordinator and recovery executor never issue ambient path-based `os.*` mutations against
-`project_root`. Every filesystem operation goes through `Backend` (`atoms.fs.backend.Backend`,
+`project_root`. Project mutations go through `Backend` (`atoms.fs.backend.Backend`,
 audited at runtime by `AuditedBackend`) and relies on eight explicit capabilities defined in
 `Capability` (`atoms.core.capabilities`):
 
 | `Capability` enum member | Required by (`ALWAYS_REQUIRED` / `variant_capabilities` / `required_capabilities`) | Semantic guarantee | `LinuxBackend` mechanism (`atoms.fs.linux` & `atoms.fs.probe`) |
 |---|---|---|---|
-| `ANCHORED_TRAVERSAL` | `ALWAYS_REQUIRED` | Opens and resolves relative paths strictly beneath a pinned root directory descriptor without following symlinks, crossing mount points, or traversing procfs magic links. | `openat2(2)` with `RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS \| RESOLVE_NO_XDEV \| RESOLVE_NO_MAGICLINKS`. |
-| `NOFOLLOW_COHERENT_READ` | `ALWAYS_REQUIRED` | Inspects and reads regular files, directories, and symlinks at the terminal component without following a terminal symlink, returning coherent `(dev, ino, mode, size, sha256)` state. | `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlinkat(2)`, and `openat(O_RDONLY \| O_NOFOLLOW \| O_CLOEXEC)` followed by `fstat(2)` verification. |
+| `ANCHORED_TRAVERSAL` | `ALWAYS_REQUIRED` | Opens and resolves relative paths strictly beneath a pinned root directory descriptor without following symlinks, crossing mount points, or traversing procfs magic links. | `openat2(2)` with `RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS \| RESOLVE_NO_XDEV`. |
+| `NOFOLLOW_COHERENT_READ` | `ReplaceFile`, file deletion and `MoveNoClobber` | Inspects and reads regular files, directories, and symlinks at the terminal component without following a terminal symlink, returning coherent `(dev, ino, mode, size, sha256)` state. | `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlinkat(2)`, and `openat(O_RDONLY \| O_NONBLOCK \| O_NOFOLLOW \| O_CLOEXEC)` followed by `fstat(2)` verification. |
 | `DURABLE_PUBLISH` | `ALWAYS_REQUIRED` | Flushes file data/metadata and parent directory entries to non-volatile media so a completed rename, link, or unlink survives a subsequent power cut. | `fsync(2)` on regular file descriptors and `O_RDONLY \| O_DIRECTORY` parent directory descriptors. |
 | `ADVISORY_PROJECT_LOCK` | `ALWAYS_REQUIRED` | Acquires an exclusive advisory lock on `<metadata_root>/lock` that rejects a contending open file description (`EACCES` / `EAGAIN`). | `flock(fd, LOCK_EX \| LOCK_NB)` on `<metadata_root>/lock` (verified at bind time by `_probe_lock` across a second open file description in the same process). |
-| `NOCLOBBER_TRANSFER` | `CreateFileNoClobber`, `DeletePath`, and `MoveNoClobber` | Atomically links or renames a directory entry to a destination leaf only when the destination leaf is absent (`EEXIST` on collision), without overwriting an existing entry. | `renameat2(olddirfd, old, newdirfd, new, RENAME_NOREPLACE)`. |
-| `ATOMIC_EXCHANGE` | `ReplaceFile` and `MoveNoClobber` | Atomically swaps two existing entries in the same directory so neither path is ever observed absent during `ReplaceFile` or `MoveNoClobber` repair. | `renameat2(dirfd, first, dirfd, second, RENAME_EXCHANGE)`. |
+| `NOCLOBBER_TRANSFER` | `ALWAYS_REQUIRED` | Atomically renames a directory entry to a destination leaf only when the destination leaf is absent (`EEXIST` on collision), without overwriting an existing entry. | `renameat2(olddirfd, old, newdirfd, new, RENAME_NOREPLACE)`. |
+| `ATOMIC_EXCHANGE` | `ReplaceFile` | Atomically swaps two entries in one directory without leaving either path absent. | `renameat2(dirfd, first, dirfd, second, RENAME_EXCHANGE)`. |
 | `IDENTITY_ANCHOR` | `MoveNoClobber` | Materializes a hardlink anchor (`.#~<txid>.<effect_id>.anchor`) to the source file so recovery can verify `(dev, ino)` identity and restore the exact preimage. | `linkat(2)` relative to the held source parent directory descriptor, followed by coherent file and identity verification. |
-| `SYMLINK_FINGERPRINT` | `DeletePath(pre=SymlinkState(...))` and any spec whose `initial_surface` or `final_surface` includes `SymlinkState` | Reads and creates symbolic links without dereferencing their targets and fingerprints `(target, mode)` coherently. | `readlinkat(2)`, `symlinkat(2)`, and `fstatat(AT_SYMLINK_NOFOLLOW)`. |
+| `SYMLINK_FINGERPRINT` | `DeletePath` with a `SymlinkState` preimage | Reads and creates symbolic links without dereferencing their targets and fingerprints `(target, mode)` coherently. | `readlinkat(2)`, `symlinkat(2)`, and `fstatat(AT_SYMLINK_NOFOLLOW)`. |
 
-In addition to checking `backend.capabilities()`, `LinuxBackend` queries `FS_IOC_GETFLAGS` on
-every traversed directory and refuses any directory with `FS_CASEFOLD_FL` (`0x40000000`) set
-(`CapabilityUnavailable`), preventing case-insensitive filename collisions between distinct POSIX
-paths or `.#~` scratch leaves.
+During project approval, the resolver checks directory flags with `FS_IOC_GETFLAGS`.
+For a casefold directory (`FS_CASEFOLD_FL`, `0x40000000`), it raises `ProjectApprovalRefused`
+to prevent filename and scratch collisions.
 
 ## Volume binding and allowlist
 
@@ -35,7 +34,7 @@ checks the allowlist before creating the probe layout and running durability pro
   volume must match a certified allowlist entry under the caller's declared `StorageProfile`.
 - `VolumeConfiguration` captures six fields from the backend, kernel, and mounted filesystem:
   - `backend_id`: `"linux"`
-  - `backend_revision`: `"linux-4"` (`LINUX_BACKEND_REVISION` in `atoms.fs.platform`)
+  - `backend_revision`: `"linux-4"` (`BACKEND_REVISION` in `atoms.fs.platform`)
   - `kernel_identifier`: `os.uname().release` (for example, `"7.2.2-arch1-1"`)
   - `filesystem_type`: `"ext4"`
   - `barrier_options`: sorted tuple of durability options from `/proc/self/mountinfo`, including
@@ -50,8 +49,8 @@ checks the allowlist before creating the probe layout and running durability pro
   in the records repository (`docs/certification/<date>-ext4-linux-<kernel>.json`, or
   `docs/certification/<feature>/<date>-ext4-linux-<kernel>.json`, a subdirectory named for what
   sets the configuration apart, when another record has the same basename). Every configuration field and the storage profile
-  must match one entry. Matching `findmnt` output alone cannot establish a match. Binding and
-  lifecycle verification raise `CapabilityUnavailable` before the coordinator opens `atoms.db`
+  must match one entry. Matching `findmnt` output alone cannot establish a match. On a mismatch,
+  binding and lifecycle verification raise `CapabilityUnavailable` before the coordinator opens `atoms.db`
   or mutates `project_root`. The refusal lists the observed configuration, declared profile,
   and certified tuples with their evidence references. To obtain evidence for a new tuple,
   follow the [recertification procedure](development.md#crash-certification-and-recertification). Two
@@ -98,7 +97,7 @@ A `(VolumeConfiguration, StorageProfile)` tuple may be added to `CERTIFIED_ALLOW
 passing the QEMU `dm-log-writes` crash-certification harness (`python/tools/certify/`). The
 harness boots a QEMU/KVM guest running the exact host kernel and `e2fsprogs`, records every
 block-layer `WRITE`, `FLUSH`, and `FUA` operation via `dm-log-writes` across nine required
-scenarios (`CERTIFICATION_SCENARIOS` in `tools/certify/record.py`), and replays every crash
+scenarios (`CERTIFICATION_SCENARIOS` in `python/tools/certify/record.py`), and replays every crash
 prefix on fresh ext4 images:
 
 | Scenario name | Workload exercised across power-cut prefixes |
@@ -108,10 +107,10 @@ prefix on fresh ext4 images:
 | `minimal-delete` | Single-file `DeletePath` tombstone transfer and commit. |
 | `minimal-move` | Single-file `MoveNoClobber` anchor creation, noclobber transfer, and commit. |
 | `minimal-mkdir` | Single-directory `CreateDirectory` work-directory setup, creation, and commit. |
-| `corpus-write` | Multi-effect transaction combining directory creation and file creation/replacement with ordered dependencies. |
+| `corpus-write` | Multi-effect transaction combining directory creation and file creation/replacement in effect order. |
 | `archive-move` | Cross-directory `MoveNoClobber` and `CreateFileNoClobber` batch exercising multi-effect path timelines and parent-directory `fsync` barriers. |
-| `caught-rollback` | Multi-effect transaction interrupted by an injected mid-execution failure and rolled back via `_roll_back`. |
-| `caught-rollback-move` | Cross-directory move and replacement transaction rolled back via `_roll_back` and verified back at `initial_surface`. |
+| `caught-rollback` | Single replacement rolled back via `_roll_back` after an injected failure. |
+| `caught-rollback-move` | Same-directory move and failed replacement rolled back via `_roll_back` and verified back at `initial_surface`. |
 
 For every replayed block-log prefix across all nine scenarios, the harness runs
 `resolve(binding, store)` and verifies that:
@@ -159,10 +158,9 @@ artifact immediately.
 - **Certified production tuple:** Linux (`backend_id = "linux"`, `backend_revision = "linux-4"`)
   on non-casefold `ext4` mounted with `barrier=1,data=ordered` over `flush-honoring-disk.v1`
   storage, for the kernel release and ext4 feature masks of each `CERTIFIED_ALLOWLIST` entry.
-- **Uncertified Linux configurations:** Other kernels, `xfs` or `btrfs` volumes (supported for
-  functional developer testing via `.atoms-test-volume`, not production allowlisted), `nobarrier`
-  mounts, and casefold-enabled (`+F`) directories are refused at runtime by `certify_volume` or
-  `LinuxBackend`.
+- **Uncertified Linux configurations:** Unlisted kernels, `xfs`, `btrfs` and `nobarrier` mounts
+  fail the allowlist check. Test fixtures can use other volumes via `.atoms-test-volume`.
+  Project approval rejects casefold directories.
 - **Other operating systems:** No macOS (`Darwin`) or Windows capability backend is implemented;
   `select_backend` (`atoms.fs.platform`) refuses non-Linux hosts.
 

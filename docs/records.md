@@ -26,13 +26,13 @@ captures cannot name any path containing a `.#~` segment:
 |---|---|---|
 | `<project_root>/.#~root-claim` | `ROOT_CLAIM_LEAF = ".#~root-claim"` (`atoms.core.scratch`) | Temporary pre-grant root-creation claim (`{"domain":"atoms.root-claim.v1","operation_id":...,"request_hash":...,"request_json":...}`, mode `0o600`), created via `create_exclusive` during `register_root`, `replicate_root`, or `fork_root` and unlinked (`remove_root_claim`) before completion. |
 | `<project_root>/.#~chain/` | `CHAIN_LEAF = ".#~chain"` (`atoms.core.scratch`) | Content-addressed directory of immutable `<sha256>` JSON chain entries recording root genesis, transaction registration, transaction settlement, and standalone intents. |
-| `<project_root>/.#~chain/.#~stage` | `STAGING_LEAF = ".#~stage"` (`atoms.chain.read`) | Temporary staging leaf inside `.#~chain/` written, `fsync`-flushed, and linked or renamed to `<sha256>` during chain publication; ignored by chain readers if left behind by a crash. |
+| `<project_root>/.#~chain/.#~stage` | `STAGING_LEAF = ".#~stage"` (`atoms.chain.inspect`) | Flushed before publication as `<sha256>`. Detached inspection can report a staged registration extending the tip as pending. |
 | `<parent>/.#~<txid>.<effect_id>.<role>` | `scratch_leaf(txid, effect_id, role)` (`atoms.core.scratch`) | Per-effect scratch leaf in the effect's target or source parent directory, where `<role>` is one of `SCRATCH_ROLES = frozenset({"staging", "tombstone", "anchor", "work"})` (`ScratchRole.STAGING`, `ScratchRole.TOMBSTONE`, `ScratchRole.ANCHOR`, `ScratchRole.WORK` in `atoms.core.recovery.model`). |
 | `<metadata_root>/lock` | `acquire_project_lock` (`atoms.fs.lock`) | Advisory exclusive lock file (`HeldProjectLock`, `flock(LOCK_EX)`) serializing all mutating and recovery-lease operations on the root pair. |
 | `<metadata_root>/atoms.db` | `open_store` (`atoms.store.connection`) | SQLite 3 metadata store in WAL mode (`synchronous = FULL`, `foreign_keys = ON`, `STRICT` tables). |
 | `<metadata_root>/blobs/sha256/<64-hex>` | `BLOBS_PARENT` (`atoms.store.blobs`) | Immutable content-addressed regular-file preimages and payloads referenced by `blob.digest` (`sha256:<64-hex>`). |
 | `<metadata_root>/staging/<txid>/` | `Workspace.staging_fd` (`atoms.store.workspace`) | Per-transaction pre-prepare staging directory (`create_workspace` / `reopen_workspace`) for captured preimages before promotion into `blobs/sha256/`. |
-| `<metadata_root>/work/<txid>/` | `Workspace.work_fd` (`atoms.store.workspace`) | Per-transaction directory holding `.#~<txid>.<effect_id>.work` directory-deletion scratch slots during `CreateDirectory` rollback. |
+| `<metadata_root>/work/<txid>/` | `Workspace.work_fd` (`atoms.store.workspace`) | Holds `.#~<txid>.<effect_id>.work` directories before `CreateDirectory` publishes them. |
 
 ## Paths and path states
 
@@ -73,7 +73,7 @@ each identified by an `effect_id` matching `SAFE_IDENTIFIER = ^[A-Za-z0-9_-]{1,6
 | `CreateFileNoClobber` (`"create_file_no_clobber"`) | `effect_id: str`, `path: str`, `post: FileState` | `path: ABSENT` -> `path: post` | `ScratchRole.STAGING` (`.#~<txid>.<effect_id>.staging`) |
 | `DeletePath` (`"delete_path"`) | `effect_id: str`, `path: str`, `pre: FileState \| SymlinkState` | `path: pre` -> `path: ABSENT` | `ScratchRole.TOMBSTONE` (`.#~<txid>.<effect_id>.tombstone`) |
 | `MoveNoClobber` (`"move_no_clobber"`) | `effect_id: str`, `source: str`, `destination: str`, `source_pre: FileState` | `source: source_pre`, `destination: ABSENT` -> `source: ABSENT`, `destination: source_pre` (regular files only, `source != destination`) | `ScratchRole.ANCHOR` in the `source` parent directory |
-| `CreateDirectory` (`"create_directory"`) | `effect_id: str`, `path: str`, `post: DirectoryState` | `path: ABSENT` -> `path: post` | `ScratchRole.WORK` (`work/<txid>/.#~<txid>.<effect_id>.work` for rollback rename) |
+| `CreateDirectory` (`"create_directory"`) | `effect_id: str`, `path: str`, `post: DirectoryState` | `path: ABSENT` -> `path: post` | `ScratchRole.WORK` (`work/<txid>/.#~<txid>.<effect_id>.work` for publication) |
 
 `TransactionSpec` (`atoms.core.spec`, constructed directly or via `build_spec` and validated by
 `compile_spec` in `atoms.core.compiler`) bundles the effects with surface declarations and chain
@@ -84,16 +84,15 @@ lineage metadata:
 | `schema_version` | `int` | Must equal `SCHEMA_VERSION = 2`. |
 | `consumer_tag` | `str` | Matches `SAFE_IDENTIFIER` (`^[A-Za-z0-9_-]{1,64}$`). |
 | `intent_digest` | `str` | Matches `^sha256:[0-9a-f]{64}$`; records the caller's upstream intent digest. |
-| `initial_surface` | `tuple[SurfaceEntry, ...]` | Strictly sorted by `path`; must cover the exact set of paths touched by `effects` (untouched paths are rejected with `SpecValidationError`). |
-| `final_surface` | `tuple[SurfaceEntry, ...]` | Strictly sorted by `path`; matches the terminal state produced on each touched path by executing `effects` in timeline order. |
-| `effects` | `tuple[Effect, ...]` | Non-empty tuple of effects with unique `effect_id` values; multi-effect timelines on the same path or ancestor-descendant paths must be ordered by explicit `dependencies`. |
-| `dependencies` | `tuple[Dependency, ...]` | Strictly sorted by `(before, after)` over declared `effect_id` values; every `Dependency(before, after)` must respect `effects` order (`order[before] < order[after]`). |
+| `initial_surface` | `tuple[SurfaceEntry, ...]` | Sorted by `path` at compilation. Must cover the exact set of paths touched by `effects` (untouched paths are rejected with `SpecValidationError`). |
+| `final_surface` | `tuple[SurfaceEntry, ...]` | Sorted by `path` at compilation. Matches the terminal state produced on each touched path by executing `effects` in timeline order. |
+| `effects` | `tuple[Effect, ...]` | At least one effect, with unique IDs. Tuple order determines path timelines. Create parent directories before descendants. |
+| `dependencies` | `tuple[Dependency, ...]` | Optional, unique edges between declared effects. Each must respect effect order. Compilation sorts by `(before, after)`. |
 | `fulfills` | `str \| None` | Optional raw 64-hex chain digest (`^[0-9a-f]{64}$`) of a prior `IntentEntry` in `.#~chain/`. |
 | `registered_paths` | `tuple[str, ...]` | Strictly sorted subset of touched paths whose `(initial, final)` surface states are published into the chain's `RegisteredEntry`. |
 
-Canonical JSON serialization (`canonical_json` in `atoms.core.canonical`) follows RFC 8785
-(JCS): UTF-8, lexicographically sorted object keys, no whitespace separators, no trailing
-newline, and integer-only numbers (floating-point values are rejected). At admission, `new_txid()`
+Canonical JSON serialization (`canonical_json` in `atoms.core.canonical`) uses UTF-8,
+sorted object keys, compact separators, no trailing newline and integer-only numbers. At admission, `new_txid()`
 (`atoms.coordinator.admission`) mints a fresh 128-bit random `txid` (`secrets.token_hex(16)`,
 32 lowercase hex characters). The canonical `TransactionSpec` is persisted in
 `transaction_record.spec_json` alongside `encode_approval_evidence(approved)` in
@@ -170,23 +169,23 @@ and validates the chain's structure and entry relationships.
 
 In `WellFormedChain` (`atoms.chain.inspect`), `pending` is a `tuple[tuple[str, str], ...]` of
 `(txid, registration_digest)` pairs for every `RegisteredEntry` with no matching `SettledEntry`.
-A new transaction, standalone intent, or `capture_states` call on a registered root refuses to
-proceed with `PendingUnresolved` if `pending` is non-empty after recovery.
+Pending registrations after recovery block transactions, intents and `ensure_files`
+with `PendingUnresolved`. Detached `capture_states` does not check the chain.
 
 ## Metadata store
 
 `<metadata_root>/atoms.db` is a SQLite 3 database configured with `PRAGMA journal_mode = WAL`,
 `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `PRAGMA application_id = 0x61746d73`
-(`1635019635`, ASCII `"atms"`), and `PRAGMA user_version = 3` (`SCHEMA_VERSION = 3` in
+(`1635020147`, ASCII `"atms"`), and `PRAGMA user_version = 3` (`SCHEMA_VERSION = 3` in
 `atoms.store.schema`). Opening a store with a mismatched `application_id`, a non-WAL journal
 mode, an unknown `user_version`, or missing/extra tables, columns, or triggers raises
 `MetadataStoreInvalid`. All six tables use SQLite `STRICT` typing:
 
 | Table | Primary key | Columns and `CHECK` constraints (`atoms.store.schema`) | Purpose |
 |---|---|---|---|
-| `transaction_record` | `txid TEXT` | `spec_json TEXT NOT NULL`, `state TEXT NOT NULL` (`'prepared'`, `'applying'`, `'applied'`, `'committed'`, `'rolling_back'`, `'rolled_back'`, `'halted'`), `committed TEXT NOT NULL` (`'uncommitted'`, `'committed'`), `rollback_result TEXT` (`'clean'`, `'halted'`), `halt_diagnostic TEXT`, `registration_digest TEXT`, `settlement_digest TEXT`, `approval_evidence TEXT NOT NULL`, `assembly_halt TEXT` | Durable transaction state machine, canonical `TransactionSpec` (`spec_json`), encoded project approval evidence, chain linkage digests, and halt diagnostics. |
+| `transaction_record` | `txid TEXT` | `spec_json TEXT NOT NULL`, `state TEXT NOT NULL` (`'prepared'`, `'applying'`, `'applied'`, `'committed'`, `'rolling_back'`, `'rolled_back'`, `'halted'`), `committed TEXT NOT NULL` (`'uncommitted'`, `'committed'`), `rollback_result TEXT` (`'restored'`, `'external_drift_preserved'`), `halt_diagnostic TEXT`, `registration_digest TEXT`, `settlement_digest TEXT`, `approval_evidence TEXT NOT NULL`, `assembly_halt TEXT` | Durable transaction state machine, canonical `TransactionSpec` (`spec_json`), encoded project approval evidence, chain linkage digests, and halt diagnostics. |
 | `effect` | `(txid, effect_id)` | `txid TEXT NOT NULL REFERENCES transaction_record(txid)`, `effect_id TEXT NOT NULL`, `variant TEXT NOT NULL` (`'create_directory'`, `'create_file_no_clobber'`, `'delete_path'`, `'move_no_clobber'`, `'replace_file'`), `journal_state TEXT NOT NULL` (`'done'`, `'pending'`, `'started'`, `'undone'`, `'undo_started'`) | Per-effect execution and rollback journal (`pending -> started -> done` and `undo_started -> undone`). |
 | `blob` | `digest TEXT` | `byte_len INTEGER NOT NULL CHECK (byte_len >= 0)` | Index of content-addressed regular-file preimages stored under `<metadata_root>/blobs/sha256/<64-hex>` (keyed in `blob` as `sha256:<64-hex>`). |
-| `active` | `singleton INTEGER` | `CHECK (singleton = 0)`, `txid TEXT NOT NULL REFERENCES transaction_record(txid)` | Single-row pointer (`singleton = 0`) naming the currently active transaction; cleared only when `DetachActive` (`detach_active`) completes. |
+| `active` | `singleton INTEGER` | `CHECK (singleton = 0)`, `txid TEXT NOT NULL REFERENCES transaction_record(txid)` | Single-row pointer (`singleton = 0`) naming the currently active transaction; cleared only when `DetachActive` (`persist_detach`) completes. |
 | `root_lifecycle` | `singleton INTEGER` | `CHECK (singleton = 0)`, `state TEXT NOT NULL` (`'writable'`, `'read-only-serviceable'`, `'read-only-unserviceable'`), `machine_id TEXT NOT NULL` (32-hex `/etc/machine-id`), `root_path TEXT NOT NULL`, `origin TEXT NOT NULL` (`'register'`, `'replicate'`, `'fork'`, `'read-serviceability'`, `'migration-v2'`) | Binds `metadata_root` to `(machine_id, root_path)` and records the root's lifecycle state and creation origin. |
 | `root_operation` | `singleton INTEGER` | `CHECK (singleton = 0)`, `operation_id TEXT NOT NULL`, `kind TEXT NOT NULL` (`'register'`, `'replicate'`, `'fork'`), `phase TEXT NOT NULL` (`'recorded'`, `'source-snapshot-durable'`, `'tree-durable'`, `'complete'`), `request_json TEXT NOT NULL`, `request_hash TEXT NOT NULL`, `source_snapshot_json TEXT`, `destination_snapshot_json TEXT`, `genesis_digest TEXT` | Crash-recovery journal for multi-step `register_root`, `replicate_root`, and `fork_root` operations. |
