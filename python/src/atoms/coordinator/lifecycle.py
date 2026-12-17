@@ -229,16 +229,6 @@ def mint_operation_id() -> RootOperationId:
     return RootOperationId(secrets.token_hex(16))
 
 
-def _require_operation_id(value: object) -> str:
-    if type(value) is not str:
-        raise ProtocolError("operation_id must be an exact str")
-    if len(value) != 32 or not set(value) <= _HEX_LOWER:
-        raise PreconditionRefused(
-            "operation_id must be 32 lowercase hexadecimal characters"
-        )
-    return value
-
-
 def register_request(
     project_root: str,
     metadata_root: str,
@@ -1309,32 +1299,6 @@ def _migrate_v2_store(
                     "the migrated catalog is not exactly the version-3 schema"
                 )
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            connection.execute("COMMIT")
-        except BaseException:
-            try:
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
-            except sqlite3.DatabaseError:
-                pass
-            raise
-    finally:
-        connection.close()
-
-
-def _create_serviceability_row(
-    metadata_root_path: str, machine_id: str, root_path: str
-) -> None:
-    """Grant case 1's row, inserted through the store's own triggers."""
-    connection = _open_writable_store(metadata_root_path)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            connection.execute(
-                "INSERT INTO root_lifecycle"
-                " (singleton, state, machine_id, root_path, origin)"
-                " VALUES (0, 'read-only-serviceable', ?, ?, 'read-serviceability')",
-                (machine_id, root_path),
-            )
             connection.execute("COMMIT")
         except BaseException:
             try:

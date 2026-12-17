@@ -150,10 +150,6 @@ def stage(workspace, name: str, content: bytes) -> None:
         os.close(fd)
 
 
-def entries_of(fd: int) -> set[str]:
-    return set(os.listdir(fd))
-
-
 def raw_connect(binding) -> sqlite3.Connection:
     """A connection that bypasses the store, for asserting on durable rows directly.
 

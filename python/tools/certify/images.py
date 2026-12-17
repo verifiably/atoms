@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
 import shutil
-import subprocess
 import uuid
 from pathlib import Path
 
@@ -69,49 +67,6 @@ def _create_raw_image(path: Path, size_mib: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as image:
         image.truncate(size_mib * 1024 * 1024)
-
-
-def _read_masks(path: Path) -> FeatureMasks:
-    with path.open("rb") as image:
-        image.seek(1024 + 0x5C)
-        raw = image.read(12)
-    if len(raw) != 12:
-        raise RuntimeError(f"short ext4 superblock read from {path}")
-    return FeatureMasks(
-        compat=int.from_bytes(raw[0:4], "little"),
-        incompat=int.from_bytes(raw[4:8], "little"),
-        ro_compat=int.from_bytes(raw[8:12], "little"),
-    )
-
-
-def build_data_image(
-    path: Path, *, size_mib: int, feature_masks: FeatureMasks, mount_options: str
-) -> Path:
-    """Build one unmounted ext4 image matching the requested feature masks."""
-    if not isinstance(mount_options, str) or "\0" in mount_options:
-        raise ValueError("mount_options must be a string without NUL bytes")
-    image = Path(path)
-    features = _mkfs_features(feature_masks)
-    _create_raw_image(image, size_mib)
-    result = subprocess.run(
-        ["mkfs.ext4", "-F", "-O", features, os.fspath(image)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"mkfs.ext4 failed: {result.stderr.strip()}")
-    expected = FeatureMasks(
-        compat=feature_masks.compat,
-        incompat=feature_masks.incompat & ~_NEEDS_RECOVERY,
-        ro_compat=feature_masks.ro_compat,
-    )
-    actual = _read_masks(image)
-    if actual != expected:
-        raise UnreproducibleFeatureSet(
-            f"mkfs.ext4 produced {actual!r}; expected {expected!r} with needs_recovery cleared"
-        )
-    return image
 
 
 def build_log_image(path: Path, size_mib: int) -> Path:
