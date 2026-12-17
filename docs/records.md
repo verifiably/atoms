@@ -1,6 +1,6 @@
 # Records and On-Disk Formats
 
-Type: data model; document types 1. `atoms` enforces `TransactionSpec` `schema_version` `2` at admission and SQLite `user_version` `3` (`application_id` `0x61746d73`, `"atms"`, with `migrate_root_to_lifecycle_v3` upgrading a clean `user_version` `2` store to `3`) on `atoms.db`; the `.#~chain/<sha256>` entry JSON envelopes are currently unversioned, while temporary `<project_root>/.#~root-claim` pre-grant records carry `"domain": "atoms.root-claim.v1"`. This document defines the durable on-disk structures and canonical encodings that [protocol.md](protocol.md) reads and mutates under the volume and storage guarantees in [durability.md](durability.md).
+Type: data model; document types 1. `atoms` enforces `TransactionSpec` `schema_version` `2` at admission and SQLite `user_version` `3` (`application_id` `0x61746d73`, `"atms"`, with `migrate_root_to_lifecycle_v3` upgrading a clean `user_version` `2` store to `3`) on `atoms.db`; the `.#~chain/<sha256>` entry JSON envelopes are currently unversioned, while three root-creation documents carry enforced domains: the temporary `<project_root>/.#~root-claim` (`atoms.root-claim.v1`), the stored operation request (`atoms.root-operation.v1`), and the stored root snapshots (`atoms.root-snapshot.v1`). Approval evidence and halt diagnostics carry no version of their own. This document defines the durable on-disk structures and canonical encodings that [protocol.md](protocol.md) reads and mutates under the volume and storage guarantees in [durability.md](durability.md).
 
 ## Roots and reserved names
 
@@ -40,8 +40,9 @@ All consumer paths inside `project_root` are validated by `require_rel_path` (`a
 before compilation or path capture:
 
 - Paths are relative POSIX strings using forward-slash (`/`) separators; leading or trailing `/`,
-  empty string `""`, empty segments (`//`), `.` or `..` segments, NUL bytes (`\x00`), and any
-  segment starting with `.#~` raise `SpecValidationError`.
+  empty string `""`, empty segments (`//`), `.` or `..` segments, NUL bytes (`\x00`), text that
+  UTF-8 cannot encode, and any segment starting with `.#~` raise `SpecValidationError`. The `.#~`
+  check also applies to each segment's NFC, NFD, and casefolded forms.
 - Two paths conflict as ancestors when one is a strict path prefix of the other (`a` vs `a/b`).
 
 A path's observed or declared state is represented by `PathState` (`atoms.core.fingerprint`):
@@ -49,9 +50,13 @@ A path's observed or declared state is represented by `PathState` (`atoms.core.f
 | Type | Fields and invariants | Meaning |
 |---|---|---|
 | `AbsentState` (`ABSENT`) | Singleton (`atoms.core.fingerprint.ABSENT`, JSON `{"type": "absent"}`) | No directory entry exists at the relative path (`ENOENT` on `lstat`). |
-| `FileState` | `content_hash: str`, `mode: int`, `byte_len: int` (JSON `"type": "file"`) | Regular file (`S_IFREG`) with `content_hash` in `sha256:<64 lowercase hex>` format, permission bits `0 <= mode <= 0o7777` (`stat.S_IMODE`), and `byte_len >= 0`. |
+| `FileState` | `content_hash: str`, `mode: int`, `byte_len: int` (JSON `"type": "file"`) | Regular file (`S_IFREG`) with `content_hash` in `sha256:<64 lowercase hex>` format, permission bits `0 <= mode <= 0o7777` (`stat.S_IMODE`), and `0 <= byte_len <= 2**63 - 1`. `byte_len` is `0` exactly when `content_hash` is the hash of empty content (`sha256:e3b0c442…b855`). |
 | `DirectoryState` | `mode: int` (JSON `"type": "directory"`) | Directory (`S_IFDIR`) with permission bits `0 <= mode <= 0o7777`. |
-| `SymlinkState` | `target: str`, `mode: int` (JSON `"type": "symlink"`) | Symbolic link (`S_IFLNK`) with non-empty, NUL-free `target` string and `0 <= mode <= 0o7777`. |
+| `SymlinkState` | `target: str`, `mode: int` (JSON `"type": "symlink"`) | Symbolic link (`S_IFLNK`) with a non-empty, NUL-free `target` that UTF-8 can encode, and `0 <= mode <= 0o7777`. |
+
+`compile_spec` and the chain codec enforce these rules on every state they accept. They describe
+any state a path can have. The states an effect may create are
+[narrower](#limits-on-what-an-effect-may-create).
 
 Special files (FIFOs, sockets, block or character devices) have no `PathState` representation.
 `FileState` records a regular file's fingerprint without its link count or inode topology.
@@ -90,6 +95,25 @@ lineage metadata:
 | `dependencies` | `tuple[Dependency, ...]` | Optional, unique edges between declared effects. Each must respect effect order. Compilation sorts by `(before, after)`. |
 | `fulfills` | `str \| None` | Optional raw 64-hex chain digest (`^[0-9a-f]{64}$`) of a prior `IntentEntry` in `.#~chain/`. |
 | `registered_paths` | `tuple[str, ...]` | Strictly sorted subset of touched paths whose `(initial, final)` surface states are published into the chain's `RegisteredEntry`. |
+
+### Limits on what an effect may create
+
+`compile_spec` refuses the following with `SpecValidationError`, in addition to the field
+constraints above:
+
+- A `ReplaceFile` or `CreateFileNoClobber` `post` whose mode lacks owner read (`0o400`), because
+  the engine must read the file back to verify it.
+- A `CreateDirectory` `post` whose mode lacks any of owner read, write, and execute (`0o700`).
+- Two declared paths, or two effect IDs, that collide after NFC normalization, casefolding, and a
+  second NFC normalization. `README.txt` and `readme.txt` cannot appear in one spec, and neither
+  can effects `A` and `a`.
+- A surface that declares an entry beneath a path it declares as absent, a file, or a symlink.
+
+The mode rules bind only those `post` fields. A preimage, a `DeletePath` or `MoveNoClobber` source,
+and a state read from disk may have any mode in `0..0o7777`. `ensure_files` applies the path and
+state rules but not the owner-read rule.
+
+### Serialized form
 
 Canonical JSON serialization (`canonical_json` in `atoms.core.canonical`) uses UTF-8,
 sorted object keys, compact separators, no trailing newline and integer-only numbers. At admission, `new_txid()`
@@ -157,9 +181,46 @@ duplicate JSON keys, unknown fields, or sibling branches (`DefectKind.SIBLING_BR
 | Entry class (`class`) | JSON fields (`atoms.chain.model`) | Linear chain invariants |
 |---|---|---|
 | `GenesisEntry` (`"genesis"`) | `class` (`"genesis"`), `payload` (base64 string of raw `bytes`), `baseline` (sorted array of `[path, state_json]` pairs), `previous` (`null`) | Exactly one genesis entry exists at index 0 (`previous: null`); any other entry with `previous: null` or a second genesis entry is rejected. |
-| `RegisteredEntry` (`"registered"`) | `class` (`"registered"`), `txid` (32-hex), `intent_digest` (`sha256:<64-hex>`), `consumer_tag`, `initial` (sorted `[path, state_json]` pairs for `registered_paths`), `final` (sorted `[path, state_json]` pairs for `registered_paths`), `fulfills` (64-hex digest of an `IntentEntry` or `null`), `previous` (64-hex digest of the current chain tip) | Appended before any filesystem effect executes; `previous` must name the single predecessor tip in `.#~chain/`. |
-| `SettledEntry` (`"settled"`) | `class` (`"settled"`), `txid` (32-hex), `registration` (64-hex digest of the matching `RegisteredEntry`), `outcome` (`"committed"` or `"rolled-back"`), `previous` (64-hex digest of the current chain tip) | Settles an earlier `RegisteredEntry` with the same `txid`; at most one `SettledEntry` may settle a given `registration` or `txid`. |
+| `RegisteredEntry` (`"registered"`) | `class` (`"registered"`), `txid` (an identifier; see below), `intent_digest` (`sha256:<64-hex>`), `consumer_tag`, `initial` (sorted `[path, state_json]` pairs for `registered_paths`), `final` (sorted `[path, state_json]` pairs for `registered_paths`), `fulfills` (64-hex digest of an `IntentEntry` or `null`), `previous` (64-hex digest of the current chain tip) | Appended before any filesystem effect executes; `previous` must name the single predecessor tip in `.#~chain/`. |
+| `SettledEntry` (`"settled"`) | `class` (`"settled"`), `txid` (an identifier; see below), `registration` (64-hex digest of the matching `RegisteredEntry`), `outcome` (`"committed"` or `"rolled-back"`), `previous` (64-hex digest of the current chain tip) | Settles an earlier `RegisteredEntry` with the same `txid`; at most one `SettledEntry` may settle a given `registration` or `txid`. |
 | `IntentEntry` (`"intent"`) | `class` (`"intent"`), `payload` (base64 string of raw `bytes`), `previous` (64-hex digest of the current chain tip) | Records an out-of-band caller intent without mutating project files; may be fulfilled by at most one committed `RegisteredEntry`. |
+
+The decoder accepts any `txid` and `consumer_tag` matching `SAFE_IDENTIFIER`. The engine itself mints
+`txid` values of 32 lowercase hex characters, which is a narrower form. Payloads must be canonical
+base64.
+
+### Path states in the chain
+
+The `[path, state_json]` pairs do not use the object form found in `spec_json`. Here `state_json`
+(`state_to_json` in `atoms.chain.model`) is an ordered array of `[key, value]` pairs whose values
+are all strings:
+
+| State | Keys, in this exact order |
+|---|---|
+| Absent | `kind` (`"absent"`) |
+| File | `kind` (`"file"`), `content_hash`, `mode`, `byte_len` |
+| Directory | `kind` (`"directory"`), `mode` |
+| Symlink | `kind` (`"symlink"`), `target`, `mode` |
+
+- `content_hash` is 64 lowercase hex characters with no `sha256:` prefix.
+- `mode` is canonical octal text from `0o0` through `0o7777`, with no leading zeros after `0o`.
+- `byte_len` is canonical decimal text from `0` through `9223372036854775807`. It is `"0"` exactly
+  when `content_hash` is the hash of empty content.
+- `target` is non-empty, has no NUL, and is encodable as UTF-8.
+
+A surface is sorted by path, has no duplicate paths, and follows the path grammar above. The same
+file state from the `README.txt` example, in `spec_json` and then in the chain:
+
+```json
+{"byte_len":12,"content_hash":"sha256:a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447","mode":420,"type":"file"}
+[["kind","file"],["content_hash","a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447"],["mode","0o644"],["byte_len","12"]]
+```
+
+Unknown or reordered keys, a value outside its form, and an unknown `kind` raise
+`ChainStateInvalid`. The detached inspector reports the same faults as `MalformedChain`. Root
+snapshots and a checked fork's `required_states` use this encoding too.
+
+### Reading the chain
 
 The decoder memoizes successful decodes by exact envelope bytes. The per-process
 cache holds up to 1,024 envelopes through 64 KiB, with a separate four-entry cache for
@@ -185,7 +246,105 @@ mode, an unknown `user_version`, or missing/extra tables, columns, or triggers r
 |---|---|---|---|
 | `transaction_record` | `txid TEXT` | `spec_json TEXT NOT NULL`, `state TEXT NOT NULL` (`'prepared'`, `'applying'`, `'applied'`, `'committed'`, `'rolling_back'`, `'rolled_back'`, `'halted'`), `committed TEXT NOT NULL` (`'uncommitted'`, `'committed'`), `rollback_result TEXT` (`'restored'`, `'external_drift_preserved'`), `halt_diagnostic TEXT`, `registration_digest TEXT`, `settlement_digest TEXT`, `approval_evidence TEXT NOT NULL`, `assembly_halt TEXT` | Durable transaction state machine, canonical `TransactionSpec` (`spec_json`), encoded project approval evidence, chain linkage digests, and halt diagnostics. |
 | `effect` | `(txid, effect_id)` | `txid TEXT NOT NULL REFERENCES transaction_record(txid)`, `effect_id TEXT NOT NULL`, `variant TEXT NOT NULL` (`'create_directory'`, `'create_file_no_clobber'`, `'delete_path'`, `'move_no_clobber'`, `'replace_file'`), `journal_state TEXT NOT NULL` (`'done'`, `'pending'`, `'started'`, `'undone'`, `'undo_started'`) | Per-effect execution and rollback journal (`pending -> started -> done` and `undo_started -> undone`). |
-| `blob` | `digest TEXT` | `byte_len INTEGER NOT NULL CHECK (byte_len >= 0)` | Index of content-addressed regular-file preimages stored under `<metadata_root>/blobs/sha256/<64-hex>` (keyed in `blob` as `sha256:<64-hex>`). |
+| `blob` | `digest TEXT` | `byte_len INTEGER NOT NULL CHECK (byte_len >= 0)` | Index of content-addressed regular-file contents, one row for every file state named by a stored spec (preimages and postimages), stored under `<metadata_root>/blobs/sha256/<64-hex>` (keyed in `blob` as `sha256:<64-hex>`). |
 | `active` | `singleton INTEGER` | `CHECK (singleton = 0)`, `txid TEXT NOT NULL REFERENCES transaction_record(txid)` | Single-row pointer (`singleton = 0`) naming the currently active transaction; cleared only when `DetachActive` (`persist_detach`) completes. |
 | `root_lifecycle` | `singleton INTEGER` | `CHECK (singleton = 0)`, `state TEXT NOT NULL` (`'writable'`, `'read-only-serviceable'`, `'read-only-unserviceable'`), `machine_id TEXT NOT NULL` (32-hex `/etc/machine-id`), `root_path TEXT NOT NULL`, `origin TEXT NOT NULL` (`'register'`, `'replicate'`, `'fork'`, `'read-serviceability'`, `'migration-v2'`) | Binds `metadata_root` to `(machine_id, root_path)` and records the root's lifecycle state and creation origin. |
 | `root_operation` | `singleton INTEGER` | `CHECK (singleton = 0)`, `operation_id TEXT NOT NULL`, `kind TEXT NOT NULL` (`'register'`, `'replicate'`, `'fork'`), `phase TEXT NOT NULL` (`'recorded'`, `'source-snapshot-durable'`, `'tree-durable'`, `'complete'`), `request_json TEXT NOT NULL`, `request_hash TEXT NOT NULL`, `source_snapshot_json TEXT`, `destination_snapshot_json TEXT`, `genesis_digest TEXT` | Crash-recovery journal for multi-step `register_root`, `replicate_root`, and `fork_root` operations. |
+
+### Recorded evidence
+
+These columns hold JSON documents. Each is validated where the table says, and a fault found while
+loading a record raises `MetadataStoreInvalid`.
+
+| Column | Versioned by | Read and checked by |
+|---|---|---|
+| `root_operation.request_json` | `domain` `atoms.root-operation.v1` | Byte comparison with the caller's or the claim's request. The claim decoder verifies the hash, canonical form, and exact fields. |
+| `root_operation.source_snapshot_json`, `destination_snapshot_json` | `domain` `atoms.root-snapshot.v1` | `parse_snapshot` (`atoms.coordinator.lifecycle`), when a copy resumes or finishes |
+| `transaction_record.approval_evidence` | Unversioned | `atoms.fs.approval`, on every record load |
+| `transaction_record.halt_diagnostic` | Unversioned | `atoms.store.records`, on every record load |
+| `transaction_record.assembly_halt` | Unversioned | `atoms.core.assembly`, on every record load |
+
+**Operation request.** Canonical JSON with sorted keys and no booleans or floats. `request_hash` is
+the 64-hex SHA-256 of the exact `request_json` bytes, without a prefix. A register request holds
+`domain`, `kind`, `project_root`, `metadata_root`, `storage_profile`, `genesis_payload_b64`, and
+`registered_surface`. A replicate request holds `domain`, `kind`, `source_root`,
+`source_metadata_root`, `dest_root`, `dest_metadata_root`, `storage_profile`, and `source_head`. A
+fork request holds the same roots and profile with `expected_source_head`, `genesis_payload_b64`,
+`surface_paths` (an array or `null`), and `dest_overrides` (`path`, `payload_b64`, `mode`). A
+checked fork adds `required_prefix` and `required_states`. A retry must produce identical bytes, or
+it raises `RootOperationMismatch`. Loading a `root_operation` row checks only column types and hex
+forms: it neither parses `request_json` nor recomputes `request_hash`.
+
+**Root snapshot.** An object with `domain`, `chain_head`, and `entries`, an array of
+`[path, state_json]` pairs sorted by path in the chain's state encoding. It omits `.#~root-claim`,
+and the source snapshot of a fork also omits `.#~chain/`. Parsing checks canonical bytes, the
+domain, and the shape of `entries`. It does not reject extra top-level fields, and each state is
+checked only when a copy uses it.
+
+**Approval evidence.** Records the directory topology that approval examined, so that recovery can
+detect a change:
+
+- `mount_id` — a non-negative integer.
+- `directories` — an array sorted by `node`, without duplicates. Each item has `node`
+  (`project_root`, `topology_directory:<n>`, or `persistent:<path>`), `path`, `identity` (`st_dev`
+  and `st_ino`, or `null` for a directory the transaction will create), `lookup_proof`
+  (`exact_bytes` or `unreproducible_casefold`), and `name_max`. Exactly one item is `project_root`,
+  with path `""` and an identity. A node named `work_root`, with a null path and identity, is
+  present exactly when the top-level `work_root` is an object.
+- `work_root` — `null`, or an object with `identity`, `lookup_proof`, and `name_max` for the
+  existing `<metadata_root>/work/` directory.
+
+**Halt diagnostic.** Present exactly when `state` is `halted`:
+
+- `pre_halt_state`, `commit_decision`, and `journals` record the transaction as it was found. The
+  last two must equal the row and its `effect` rows.
+- `projected_transaction_state` and `projected_journals` give the planned position at which
+  classification stopped.
+- `effect_id` (or `null`), `paths`, `expected`, and `observed` name the disputed evidence. Each
+  observation has `slot` (`persistent:<path>` or `scratch:<effect_id>:<role>`), `state`,
+  `has_unmodeled_child`, and `file_build_relation` (`exact`, `strict_prefix`, `diverged`, or
+  `null`). A `state` uses `kind` with typed values, and may also be `unrecognized`, `contended`, or
+  `inaccessible`.
+- `identity_relations` lists `left_slot`, `right_slot`, and `relation` (`same` or `different`).
+- `reason` is one of `journal_topology_invalid`, `commit_decision_conflict`,
+  `active_binding_missing`, `effect_tuple_unattributable`, `directory_not_empty`,
+  `committed_surface_mismatch`, `plan_precondition_changed`, or `mutation_denied`.
+- `operator_action` is `repair_durable_metadata` for the first three reasons and
+  `inspect_preserved_evidence` for the rest.
+
+The decoder rejects missing, unknown, and duplicate fields and unknown enum values. Unlike the other
+documents here, it accepts JSON that is not in canonical form.
+
+**Assembly halt.** Holds `txid`, `reason` (`approval-evidence-mismatch`), `expected` (the record's
+`approval_evidence`), `operator_action` (`restore-approved-topology`), and a non-empty `findings`
+array. Each finding has `path`, `kind`, and `observed` facts. The kinds are `node-missing`,
+`wrong-entry-kind`, `mount-boundary`, `access-denied`, `identity-changed`, `constraints-changed`,
+`mount-changed`, and `work-root-changed`. `state` keeps its earlier value.
+
+### Store invariants
+
+Schema triggers and `CHECK` constraints enforce these on every write:
+
+- **Write-once values.** `spec_json` and `approval_evidence` never change.
+  `registration_digest`, `settlement_digest`, `assembly_halt`, both snapshots, and
+  `genesis_digest` never change once set. The host, path, and origin of `root_lifecycle` and the
+  ID, kind, and request of `root_operation` are fixed, and neither row can be deleted. No trigger
+  makes `halt_diagnostic` write-once.
+- **Transaction order.** Registration is recorded only while `prepared` with every effect
+  `pending`, and the record leaves `prepared` only afterward. An effect starts only while
+  `applying`. Settlement is recorded only on a registered terminal record. `active` is never
+  updated, and is deleted only for a settled terminal record without an assembly halt. An assembly
+  halt freezes the record and its journals.
+- **Lifecycle pairs.** `register` and `fork` roots are `read-only-unserviceable` or `writable`,
+  `replicate` roots are `read-only-unserviceable` or `read-only-serviceable`, `read-serviceability`
+  roots are `read-only-serviceable`, and `migration-v2` roots are `writable`. The first three need an
+  operation row of the same kind, and the last two forbid one.
+- **Operation phases.** Copies advance `recorded`, `source-snapshot-durable`, `tree-durable`,
+  `complete`. Registration skips `source-snapshot-durable`. A source snapshot exists only for a copy
+  past `recorded`. A destination snapshot exists from `tree-durable`, with `genesis_digest` for
+  `register` and `fork` but never for `replicate`.
+
+Loading a record, and committing any write that takes the full check, also requires that the stored
+spec is canonical and compiles, that the `effect` rows match it, that every file state it names has
+a `blob` row of the declared length, and that `rollback_result` is set exactly when the state is
+`rolled_back`. A failure raises `MetadataStoreInvalid` on load and `ProtocolError` before a commit.

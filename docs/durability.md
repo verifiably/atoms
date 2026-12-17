@@ -60,19 +60,34 @@ checks the allowlist before creating the probe layout and running durability pro
 ## SQLite-WAL probe
 
 Allowlist membership alone does not prove that the running kernel, filesystem, and SQLite build
-honor cross-process WAL visibility on the target mount. During `bind_project_volume`,
-`certify_volume` invokes `certify_sqlite_wal` (`atoms.fs.probe`) on `<metadata_root>/probe/certify.db`
-(cached per process per volume key `(st_dev, VolumeConfiguration)`):
+coordinate WAL writers across processes on the target mount. During `bind_project_volume`,
+`certify_volume` invokes `certify_sqlite_wal` (`atoms.fs.probe`) on `<metadata_root>/probe/certify.db`:
 
-1. **Writer child** — opens `<metadata_root>/probe/certify.db` in `WAL` mode with
-   `synchronous = FULL`, commits a sentinel row without checkpointing, and exits immediately
-   without running SQLite connection teardown (`os._exit(0)`), leaving the committed frame solely
-   in `certify.db-wal`.
-2. **Reader and checkpoint verification** — reopens `<metadata_root>/probe/certify.db`, verifies
-   that the sentinel row is visible through WAL recovery, runs `PRAGMA wal_checkpoint(TRUNCATE)`,
-   and verifies that the row remains durable after WAL truncation.
+1. **Parent setup** — the binding process opens the database, selects `WAL` mode (refusing if
+   SQLite reports another mode), sets `synchronous = FULL`, and commits `user_version = 1`.
+2. **Contender refusal** — the parent takes the write lock with `BEGIN IMMEDIATE` and holds it. A
+   separate Python process with a zero busy timeout must read the committed `user_version` `1`,
+   and its own `BEGIN IMMEDIATE` must fail with `SQLITE_BUSY`.
+3. **Release** — the parent commits, releasing the lock, before it judges the contender's result.
+4. **Child write** — a second process, with a 30-second busy timeout, takes the write lock, must
+   still read `1`, sets `user_version = 2`, and commits.
+5. **Parent observation** — the parent's original connection must read `2`.
 
-If the probe fails or observes stale state, `certify_sqlite_wal` raises `CapabilityUnavailable`.
+Each child has a 60-second limit. A child failure or timeout, a wrong version, a contender that
+gets the lock, or an SQLite operational error in the parent raises `CapabilityUnavailable`. The
+probe then removes `certify.db`, `certify.db-wal`, and `certify.db-shm`. Binding also empties
+`probe/` before and after its probes.
+
+A successful result is cached in memory for the life of the process. The key is the whole
+`CertifiedVolume` (`atoms.fs.probe`): the mount ID, the device number of `metadata_root`, the full
+`/proc/self/mountinfo` entry (device, mount point, mount options, filesystem type, and superblock
+options), and the `VolumeConfiguration`. A remount that changes any of these runs the probe again.
+Failures are not cached. The allowlist match and the backend capability probes run on every bind.
+
+The probe establishes only that a held write lock excludes another process and that each process
+sees the other's committed WAL state. It does not simulate a crash, replay a WAL after power loss,
+or checkpoint. The [crash-certification matrix](#crash-certification-matrix) supplies the
+power-cut evidence. It runs under QEMU before a tuple is allowlisted, never during a bind.
 
 ## Ensured files
 
