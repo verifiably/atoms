@@ -330,8 +330,9 @@ Recovery distinguishes four outcomes for evidence it did not expect:
 - **Preservation** leaves another writer's bytes at the target and continues. An uninterrupted recovery then settles `"rolled-back"`, with
   `rollback_result` `external_drift_preserved` instead of `restored`. Known gap: the journal does not record
   that a target was preserved. If recovery is interrupted after a started effect enters `UNDO_STARTED` and before `ROLLED_BACK` is stored, the next
-  recovery can halt on the preserved target. For a `create_directory` whose preserved target is an empty directory with the effect's own mode, it can
-  instead remove that directory. A preserved `PENDING` effect is not affected.
+  recovery can halt on the preserved target. If the target also equals the effect's own postimage (a `create_file_no_clobber` file with the same content
+  and mode, or an empty `create_directory` directory with the same mode), it can instead remove that target as its own creation and record `restored`. A
+  preserved `PENDING` effect is not affected.
 - **Refusal** (`PreconditionRefused`, `ProjectApprovalRefused`, `PendingUnresolved`) declines a request. It records no halt.
 - **Halt** (`TransactionHalted`) freezes the transaction because its effects cannot be attributed safely.
 - **Invalidation** (`ChainStateInvalid`, `MetadataStoreInvalid`) means the chain or store cannot be trusted. It writes no halt row and attempts no
@@ -339,8 +340,9 @@ Recovery distinguishes four outcomes for evidence it did not expect:
 
 ### Plan execution and halts
 
-`run_plan` persists each journal and state step in its own store transaction. Before each filesystem mutation it observes that effect's own paths
-and scratch entry again and authorizes the step against them. Drift on another effect's path does not stop the step. `DetachActive` first makes the matching `SettledEntry` durable and records `settlement_digest`, then clears `active`.
+`run_plan` persists each journal and state step in its own store transaction. Before each filesystem mutation it observes again what that step
+covers and authorizes the step against it. During rollback that is the effect's own paths and scratch entry. During committed cleanup it is only the
+scratch entry being removed. Drift anywhere else does not stop the step. `DetachActive` first makes the matching `SettledEntry` durable and records `settlement_digest`, then clears `active`.
 
 A transaction can halt in two ways, and each is persisted before it is raised:
 
