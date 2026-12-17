@@ -103,6 +103,7 @@ def main(project_root: str, metadata_root: str) -> int:
             probe, project_root, STORAGE
         )
     if config.get("recover"):
+        _configure_store_cut(config, events)
         halted = False
         try:
             with root._recovery_lease(
@@ -116,7 +117,10 @@ def main(project_root: str, metadata_root: str) -> int:
                 "SELECT state, halt_diagnostic FROM transaction_record "
                 "WHERE txid = (SELECT txid FROM active)"
             ).fetchone()
-        print(json.dumps({"halted": halted, "active": row}))
+        output: dict = {"halted": halted, "active": row}
+        if config.get("store_cut") == "record":
+            output["events"] = events
+        print(json.dumps(output))
         return 0
     if "umask" in config:
         from atoms.coordinator import execute

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -469,3 +472,80 @@ def test_store_commit_barrier_cuts_converge(
     )
     committed = index >= (8 if side == "before" else 7)
     _assert_terminal(project, metadata, "create", committed=committed)
+
+
+def _inspect_copied_store(metadata: Path, scratch: Path) -> tuple[str | None, list[tuple[str, str]]]:
+    """Read durable transaction and journal rows from a copy so live WAL files stay untouched."""
+    scratch.mkdir()
+    for name in ("atoms.db", "atoms.db-wal", "atoms.db-shm"):
+        source = metadata / name
+        if source.exists():
+            shutil.copy2(source, scratch / name)
+    with contextlib.closing(sqlite3.connect(scratch / "atoms.db")) as connection:
+        row = connection.execute(
+            "SELECT txid, state FROM transaction_record "
+            "WHERE txid = (SELECT txid FROM active)"
+        ).fetchone()
+        if row is None:
+            return None, []
+        txid, state = row
+        journals = connection.execute(
+            "SELECT effect_id, journal_state FROM effect WHERE txid = ? ORDER BY effect_id",
+            (txid,),
+        ).fetchall()
+    return state, [(effect_id, journal) for effect_id, journal in journals]
+
+
+@pytest.mark.parametrize(
+    ("cut_name", "recovery_cut_side", "recovery_commit_index", "expect_dir_present"),
+    [
+        ("after-e1-undo-started", "after", 2, True),
+        ("before-e1-undone", "before", 3, False),
+    ],
+    ids=["after-e1-undo-started", "before-e1-undone"],
+)
+def test_interrupted_recovery_at_undo_started_before_pending_converges(
+    ext4_volume,
+    monkeypatch,
+    cut_name,
+    recovery_cut_side,
+    recovery_commit_index,
+    expect_dir_present,
+) -> None:
+    """SIGKILL during recovery while e1 is UNDO_STARTED and e2 is PENDING still converges."""
+    project, metadata = _roots(ext4_volume, f"recovery-undo-pending-{cut_name}")
+    _prepare(project, metadata, "mkdir", monkeypatch)
+    # Forward mkdir commits: 1 prepared, 2 registration-binding, 3 applying,
+    # 4 e1-started, 5 e1-done (e2 remains PENDING).
+    _child(
+        project,
+        metadata,
+        {"variant": "mkdir", "store_cut": "after", "countdown": 5},
+        killed=True,
+    )
+    forward_state, forward_journals = _inspect_copied_store(
+        metadata, ext4_volume / f"inspect-forward-{cut_name}"
+    )
+    assert forward_state == "applying"
+    assert forward_journals == [("e1", "done"), ("e2", "pending")]
+    assert (project / "d").is_dir()
+
+    # Recovery commits: 1 rolling_back, 2 e1->undo_started, [rmdir d], 3 e1->undone, ...
+    _child(
+        project,
+        metadata,
+        {
+            "recover": True,
+            "store_cut": recovery_cut_side,
+            "countdown": recovery_commit_index,
+        },
+        killed=True,
+    )
+    recovery_state, recovery_journals = _inspect_copied_store(
+        metadata, ext4_volume / f"inspect-recovery-{cut_name}"
+    )
+    assert recovery_state == "rolling_back"
+    assert recovery_journals == [("e1", "undo_started"), ("e2", "pending")]
+    assert (project / "d").is_dir() is expect_dir_present
+
+    _assert_terminal(project, metadata, "mkdir", committed=False)

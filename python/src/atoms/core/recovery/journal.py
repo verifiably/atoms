@@ -111,7 +111,7 @@ def _reverse_language(states: tuple[JournalState, ...]) -> bool:
         if state is JournalState.UNDONE and phase in {0, 1, 2}:
             phase = 2
             continue
-        if state is JournalState.PENDING and phase in {0, 2, 3}:
+        if state is JournalState.PENDING:
             phase = 3
             continue
         return False

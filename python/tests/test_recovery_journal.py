@@ -1,12 +1,25 @@
 import pytest
 
+from atoms.core.compiler import compile_spec
+from atoms.core.effects import CreateFileNoClobber
 from atoms.core.errors import ProtocolError
+from atoms.core.fingerprint import ABSENT
 from atoms.core.recovery import (
+    OBSERVED_ABSENT,
     CommitDecision,
     EffectJournalState,
     HaltReason,
     JournalState,
+    PersistentNode,
+    PersistentObservation,
+    ProjectRoot,
+    RecoveryTopology,
+    ScratchNode,
+    ScratchObservation,
+    ScratchRole,
+    TopologyParent,
     TransactionState,
+    build_recovery_snapshot,
 )
 from atoms.core.recovery.journal import (
     AuthorityKind,
@@ -14,7 +27,9 @@ from atoms.core.recovery.journal import (
     classify_transaction_authority,
     reconstruct_frontiers,
 )
+from atoms.core.spec import build_spec
 from tests.recovery_support import create_snapshot
+from tests.support import DIGEST, F, G
 
 
 @pytest.mark.parametrize(
@@ -59,6 +74,9 @@ def test_detached_nonterminal_halts_without_reattachment():
     [
         (JournalState.DONE, JournalState.STARTED, JournalState.PENDING),
         (JournalState.DONE, JournalState.UNDO_STARTED, JournalState.UNDONE),
+        (JournalState.DONE, JournalState.UNDO_STARTED, JournalState.PENDING),
+        (JournalState.UNDO_STARTED, JournalState.UNDONE, JournalState.PENDING),
+        (JournalState.UNDO_STARTED, JournalState.PENDING, JournalState.PENDING),
         (JournalState.DONE, JournalState.UNDONE, JournalState.PENDING),
         (JournalState.DONE, JournalState.DONE, JournalState.DONE),
         (JournalState.UNDONE, JournalState.UNDONE, JournalState.PENDING),
@@ -70,11 +88,69 @@ def test_rolling_back_accepts_reachable_frontiers(three_effect_snapshot, states)
     assert classify_transaction_authority(snapshot).kind is AuthorityKind.CLASSIFY
 
 
-def test_rolling_back_rejects_started_followed_by_undone(three_effect_snapshot):
-    snapshot = three_effect_snapshot(
-        TransactionState.ROLLING_BACK,
-        (JournalState.STARTED, JournalState.UNDONE, JournalState.PENDING),
+def test_two_effect_rolling_back_accepts_undo_started_before_pending():
+    compiled = compile_spec(
+        build_spec(
+            consumer_tag="cnsmr",
+            intent_digest=DIGEST,
+            initial_surface={"a.txt": ABSENT, "b.txt": ABSENT},
+            final_surface={"a.txt": F, "b.txt": G},
+            effects=(
+                CreateFileNoClobber("e1", "a.txt", F),
+                CreateFileNoClobber("e2", "b.txt", G),
+            ),
+        )
     )
+    project = ProjectRoot()
+    topology = RecoveryTopology(
+        parents=(
+            TopologyParent(PersistentNode("a.txt"), project),
+            TopologyParent(PersistentNode("b.txt"), project),
+            TopologyParent(ScratchNode("e1", ScratchRole.STAGING), project),
+            TopologyParent(ScratchNode("e2", ScratchRole.STAGING), project),
+        )
+    )
+    snapshot = build_recovery_snapshot(
+        compiled=compiled,
+        topology=topology,
+        transaction_state=TransactionState.ROLLING_BACK,
+        commit_decision=CommitDecision.UNCOMMITTED,
+        rollback_result=None,
+        halt_diagnostic=None,
+        active=True,
+        journals=(
+            EffectJournalState("e1", JournalState.UNDO_STARTED),
+            EffectJournalState("e2", JournalState.PENDING),
+        ),
+        persistent_observations=(
+            PersistentObservation("a.txt", OBSERVED_ABSENT),
+            PersistentObservation("b.txt", OBSERVED_ABSENT),
+        ),
+        scratch_observations=(
+            ScratchObservation("e1", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+            ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+        ),
+    )
+    decision = classify_transaction_authority(snapshot)
+    assert decision.kind is AuthorityKind.CLASSIFY
+    assert decision.halt_reason is None
+
+
+@pytest.mark.parametrize(
+    "states",
+    [
+        (JournalState.STARTED, JournalState.UNDONE, JournalState.PENDING),
+        (JournalState.STARTED, JournalState.UNDO_STARTED, JournalState.PENDING),
+        (JournalState.UNDO_STARTED, JournalState.STARTED, JournalState.PENDING),
+        (JournalState.UNDO_STARTED, JournalState.UNDO_STARTED, JournalState.PENDING),
+        (JournalState.UNDO_STARTED, JournalState.PENDING, JournalState.UNDO_STARTED),
+        (JournalState.UNDO_STARTED, JournalState.PENDING, JournalState.UNDONE),
+        (JournalState.UNDO_STARTED, JournalState.PENDING, JournalState.DONE),
+        (JournalState.UNDO_STARTED, JournalState.PENDING, JournalState.STARTED),
+    ],
+)
+def test_rolling_back_rejects_illegal_undo_frontiers(three_effect_snapshot, states):
+    snapshot = three_effect_snapshot(TransactionState.ROLLING_BACK, states)
     decision = classify_transaction_authority(snapshot)
     assert decision.kind is AuthorityKind.HALT
     assert decision.halt_reason is HaltReason.JOURNAL_TOPOLOGY_INVALID
@@ -99,8 +175,20 @@ def test_rolling_back_rejects_undone_after_pending(three_effect_snapshot, states
     [
         (TransactionState.PREPARED, (JournalState.DONE,) * 3),
         (
+            TransactionState.PREPARED,
+            (JournalState.UNDO_STARTED, JournalState.PENDING, JournalState.PENDING),
+        ),
+        (
+            TransactionState.APPLYING,
+            (JournalState.UNDO_STARTED, JournalState.PENDING, JournalState.PENDING),
+        ),
+        (
             TransactionState.ROLLED_BACK,
             (JournalState.DONE, JournalState.UNDONE, JournalState.PENDING),
+        ),
+        (
+            TransactionState.ROLLED_BACK,
+            (JournalState.UNDO_STARTED, JournalState.PENDING, JournalState.PENDING),
         ),
     ],
 )
@@ -270,6 +358,16 @@ def test_forward_frontier_selects_started_repeated_path_occurrence(
         (
             (JournalState.DONE, JournalState.UNDO_STARTED, JournalState.UNDONE),
             1,
+            JournalState.UNDO_STARTED,
+        ),
+        (
+            (JournalState.DONE, JournalState.UNDO_STARTED, JournalState.PENDING),
+            1,
+            JournalState.UNDO_STARTED,
+        ),
+        (
+            (JournalState.UNDO_STARTED, JournalState.PENDING, JournalState.PENDING),
+            0,
             JournalState.UNDO_STARTED,
         ),
         (
