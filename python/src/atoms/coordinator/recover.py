@@ -549,15 +549,14 @@ def _observe_snapshot(
             )
         relation: FileBuildRelation | None = None
         effect = effects[row.effect_id]
-        relation_required = (
-            journals[row.effect_id] is JournalState.STARTED
-            and type(entry) is ObservedFile
-            and (
-                type(effect) is CreateFileNoClobber
-                or type(effect) is ReplaceFile
-                and type(live[effect.path]) is ObservedFile
-                and cast(ObservedFile, live[effect.path]).state == effect.pre
-            )
+        journal = journals[row.effect_id]
+        relation_required = type(entry) is ObservedFile and (
+            type(effect) is CreateFileNoClobber
+            and journal in {JournalState.STARTED, JournalState.PRESERVING}
+            or type(effect) is ReplaceFile
+            and journal is JournalState.STARTED
+            and type(live[effect.path]) is ObservedFile
+            and cast(ObservedFile, live[effect.path]).state == effect.pre
         )
         if relation_required:
             state = cast(CreateFileNoClobber | ReplaceFile, effect).post

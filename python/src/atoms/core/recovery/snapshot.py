@@ -435,11 +435,11 @@ def _construction_relation_required(
     persistent_by_path: Mapping[str, ObservedEntry],
     scratch: ScratchObservation,
 ) -> bool:
-    if journal is not JournalState.STARTED or type(scratch.entry) is not ObservedFile:
+    if type(scratch.entry) is not ObservedFile:
         return False
     if type(effect) is CreateFileNoClobber:
-        return True
-    if type(effect) is ReplaceFile:
+        return journal in {JournalState.STARTED, JournalState.PRESERVING}
+    if type(effect) is ReplaceFile and journal is JournalState.STARTED:
         live = persistent_by_path[effect.path]
         return type(live) is ObservedFile and live.state == effect.pre
     return False

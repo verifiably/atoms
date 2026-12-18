@@ -309,8 +309,14 @@ A commit decision that contradicts the transaction state halts, and so does an i
 
 ### Rollback decisions
 
-Each started effect moves through `UNDO_STARTED` to `UNDONE`. "External" means a state that is neither the effect's preimage nor its postimage. Any tuple
-not listed halts.
+Ordinary undo moves through `UNDO_STARTED` to `UNDONE`. When a started effect must preserve
+another writer's entry, recovery commits `PRESERVING` before any exchange or removal. A move or
+directory can also enter `PRESERVING` from `UNDO_STARTED` when the evidence below selects
+preservation. After cleanup and its flushes, recovery commits `PRESERVED`. Pending drift never
+changes the effect journal. Only the terminal transaction writes the rollback result.
+
+"External" means a state that is neither the effect's preimage nor its postimage. Any tuple
+outside these rules halts.
 
 | `EffectVariant` | `JournalState` | Live tuple | Decision |
 | ---|---|---|--- |
@@ -337,25 +343,47 @@ not listed halts.
 | `create_directory` | `STARTED`, `UNDO_STARTED` | Target `post`, work directory the same inode | Remove both |
 | `create_directory` | `STARTED`, `UNDO_STARTED` | Target `post` or external, work directory attributable but another inode | Remove the work directory, preserve the target |
 
-A partial staging file is a strict prefix of the postimage blob. A work directory is attributable when it holds the effect's postimage, or is an empty
+On resuming `PRESERVING`, each of these decisions preserves the target or move destination.
+
+| Effect | Live tuple | Remaining work |
+| --- | --- | --- |
+| Replacement with distinct states | Target `post`, external staging | Exchange once, remove postimage staging |
+| Same replacement after exchange | External target, staging `post` or absent | Remove remaining staging |
+| File creation | Target `post` or external, staging partial, `post` or absent | Remove remaining staging |
+| Move | Source `source_pre`, external destination, anchor absent or the same inode as source | Remove remaining anchor |
+| Directory creation | Target `post` or external, work absent or an attributable empty directory with a different identity | Remove remaining work |
+
+A `PRESERVED` effect requires the cleaned form with absent scratch. A move's source may have
+been reversed further and must match its reconstructed frontier. No transition or mutation is
+repeated for a completed effect. Both markers contribute `external_drift_preserved` even when
+only metadata work remains. If an earlier effect would change a protected entry, including its
+identity, the entire proposal halts before execution. Other completed effects still require
+independent evidence.
+
+A regular file staged for creation requires comparison with the postimage blob in `STARTED`
+and `PRESERVING`, including a fresh comparison before removal. For `PRESERVED`, unexpected
+staging halts rollback without a blob comparison. A partial staging file is a strict prefix of the postimage blob. A work directory is attributable when it holds the effect's postimage, or is an empty
 directory with no permissions beyond `0o700`. A directory that recovery would remove but that is not empty halts with `directory_not_empty`. When a
 replacement has equal `pre` and `post`, the target must equal that state and rollback only removes staging. For `PENDING` and `UNDONE`, a target's
 admissible frontier states are the postimage of the latest prior `DONE` effect on that path, either preimage or postimage of a latest prior `STARTED` or
-`UNDO_STARTED` effect, or the initial surface when no prior effect on the path is `DONE`, `STARTED`, or `UNDO_STARTED`.
+`UNDO_STARTED` or `PRESERVING` effect, or the initial surface when none remains. Both
+`UNDONE` and `PRESERVED` drop out of the frontier. Reverse journals allow a `DONE` prefix, one
+optional `UNDO_STARTED` or `PRESERVING`, a sequence of `UNDONE` or `PRESERVED`, then a `PENDING` tail.
 
 Recovery distinguishes four outcomes for evidence it did not expect:
 
-- **Preservation** leaves another writer's bytes at the target and continues. An uninterrupted recovery then settles `"rolled-back"`, with
+- **Preservation** leaves another writer's bytes at the target and continues. Recovery then settles `"rolled-back"`, with
   `rollback_result` `external_drift_preserved` instead of `restored`.
 - **Refusal** (`PreconditionRefused`, `ProjectApprovalRefused`, `PendingUnresolved`) declines a request. It records no halt.
 - **Halt** (`TransactionHalted`) freezes the transaction because its effects cannot be attributed safely.
 - **Invalidation** (`ChainStateInvalid`, `MetadataStoreInvalid`) means the chain or store cannot be trusted. It writes no halt row and attempts no
   rollback. A missing or corrupt blob file is in this class.
 
-Known gap in a rollback that is itself interrupted: the journal does not record that a target was preserved. If recovery stops after the preserving effect
-enters `UNDO_STARTED` and before `ROLLED_BACK` is stored, the next recovery can halt on the preserved target. If the target also equals the effect's own
-postimage (a `create_file_no_clobber` file with the same content and mode, or an empty `create_directory` directory with the same mode), it can instead
-remove that target as its own creation and record `restored`.
+Once evidence selects preservation, interruptions during rollback preserve the same external
+entry and settlement on restart, assuming no further writer intervenes. This includes a file
+or directory matching the intended postimage while distinct scratch survives. A matching
+creation first seen alone still follows ordinary undo. Partial staging under ordinary
+`UNDO_STARTED` can still halt.
 
 ### Plan execution and halts
 

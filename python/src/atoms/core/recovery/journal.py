@@ -113,10 +113,10 @@ def _reverse_language(states: tuple[JournalState, ...]) -> bool:
     for state in states:
         if phase == 0 and state is JournalState.DONE:
             continue
-        if phase == 0 and state is JournalState.UNDO_STARTED:
+        if phase == 0 and state in {JournalState.UNDO_STARTED, JournalState.PRESERVING}:
             phase = 1
             continue
-        if state is JournalState.UNDONE and phase in {0, 1, 2}:
+        if state in {JournalState.UNDONE, JournalState.PRESERVED} and phase in {0, 1, 2}:
             phase = 2
             continue
         if state is JournalState.PENDING:
@@ -223,7 +223,10 @@ def classify_transaction_authority(
         )
 
     states = tuple(journal.state for journal in snapshot.journals)
-    if not _legal_journal_language(state, states):
+    if not _legal_journal_language(state, states) or not preservation_coherent(
+        snapshot.compiled.spec.effects, states, state,
+        snapshot.commit_decision, snapshot.rollback_result,
+    ):
         return AuthorityDecision(
             kind=AuthorityKind.HALT,
             halt_reason=HaltReason.JOURNAL_TOPOLOGY_INVALID,
@@ -348,6 +351,7 @@ def _reverse_frontier(
             JournalState.DONE,
             JournalState.STARTED,
             JournalState.UNDO_STARTED,
+            JournalState.PRESERVING,
         }
     ]
     if not candidates:
@@ -358,7 +362,7 @@ def _reverse_frontier(
         admissible = (selected.post,)
     elif journal_state is JournalState.STARTED:
         admissible = _unique_states(selected.pre, selected.post)
-    elif journal_state is JournalState.UNDO_STARTED:
+    elif journal_state in {JournalState.UNDO_STARTED, JournalState.PRESERVING}:
         admissible = _unique_states(selected.post, selected.pre)
     else:
         raise ProtocolError("reverse frontier selected an unsupported journal state")

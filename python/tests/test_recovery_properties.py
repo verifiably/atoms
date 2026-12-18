@@ -64,6 +64,8 @@ _RELEVANT_JOURNALS = (
     JournalState.STARTED,
     JournalState.DONE,
     JournalState.UNDO_STARTED,
+    JournalState.PRESERVING,
+    JournalState.PRESERVED,
 )
 _NON_IDENTITY_STEPS = {
     TransitionTransactionState,
@@ -1088,7 +1090,7 @@ def test_every_prefix_of_pending_tail_rollback_reclassifies_without_halting(
     )
 
 
-def test_same_path_started_with_external_writer_still_records_external_drift():
+def test_same_path_preservation_with_pending_tail():
     project = ProjectRoot()
     compiled = compile_spec(
         build_spec(
@@ -1130,11 +1132,253 @@ def test_same_path_started_with_external_writer_still_records_external_drift():
             ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
         ),
     )
+    _check_preservation_cuts(
+        source, (PersistentObservation("a.txt", external_entry),),
+        (JournalState.PRESERVED, JournalState.PENDING),
+    )
+
+
+def _check_preservation_cuts(source, expected_live, expected_journals):
     plan = classify_recovery(source)
     assert type(plan) is ActionPlan
-    terminal = apply_recovery_plan(source, plan)
-    assert terminal.transaction_state is TransactionState.ROLLED_BACK
-    assert terminal.rollback_result is RollbackResult.EXTERNAL_DRIFT_PRESERVED
-    assert terminal.persistent_observations == (
-        PersistentObservation("a.txt", external_entry),
+    assert plan.disposition is PlanDisposition.ROLL_BACK_REFUSED
+    expected = apply_recovery_plan(source, plan)
+    assert expected.transaction_state is TransactionState.ROLLED_BACK
+    assert expected.rollback_result is RollbackResult.EXTERNAL_DRIFT_PRESERVED
+    assert not expected.active
+    assert expected.persistent_observations == expected_live
+    assert all(item.entry == OBSERVED_ABSENT for item in expected.scratch_observations)
+    for first in range(len(plan.steps) + 1):
+        prefix = reduce_recovery_plan_prefix(source, plan, first)
+        resumed = classify_recovery(prefix)
+        if first == len(plan.steps):
+            assert type(resumed) is NoRecoveryPlan
+            assert apply_recovery_plan(prefix, resumed) == expected
+            continue
+        assert type(resumed) is ActionPlan, (first, prefix.journals)
+        if first == len(plan.steps) - 1:
+            assert resumed.steps == (DetachActive(),)
+        for second in range(len(resumed.steps) + 1):
+            cut = reduce_recovery_plan_prefix(prefix, resumed, second)
+            if cut.transaction_state is not TransactionState.ROLLED_BACK:
+                assert cut.rollback_result is None
+            last = classify_recovery(cut)
+            assert type(last) is not HaltPlan, (first, second, cut.journals)
+            terminal = apply_recovery_plan(cut, last)
+            assert terminal == expected
+            fixed = classify_recovery(terminal)
+            assert type(fixed) is NoRecoveryPlan
+            assert apply_recovery_plan(terminal, fixed) == terminal
+    assert tuple(j.state for j in expected.journals) == expected_journals
+    return plan
+
+
+@pytest.mark.parametrize("case", [
+    "replacement", "directory", "directory-undo", "directory-scaffold",
+    "move", "move-undo", "file", "partial", "external", "external-absent",
+])
+def test_preservation_survives_every_second_cut(case):
+    from tests import recovery_support as support
+
+    origin = JournalState.UNDO_STARTED if case.endswith("-undo") else JournalState.STARTED
+    if case == "replacement":
+        source, _ = support.make_replace_case("post", "external", origin)
+        live = (PersistentObservation("a.txt", source.scratch_observations[0].entry),)
+    elif case.startswith("directory"):
+        work = "scaffold" if case.endswith("scaffold") else "post"
+        target = "external" if case.endswith("scaffold") else "post"
+        source, _ = support.make_directory_case(target, work, "different", False, origin)
+        live = source.persistent_observations
+    elif case.startswith("move"):
+        source, _ = support.make_move_case("pre", "external", "pre", "source_anchor_same", origin)
+        live = source.persistent_observations
+    else:
+        staging = {"partial": "prefix", "external-absent": "absent"}.get(case, "post")
+        target = "external" if case.startswith("external") else "post"
+        source, _ = support.make_create_file_case(target, staging, origin)
+        live = source.persistent_observations
+    plan = _check_preservation_cuts(source, live, (JournalState.PRESERVED,))
+    steps = [s for s in plan.steps if type(s) is not TransitionTransactionState]
+    assert steps[0] == TransitionEffectState("e1", origin, JournalState.PRESERVING)
+    assert steps[-2] == TransitionEffectState("e1", JournalState.PRESERVING, JournalState.PRESERVED)
+    assert sum(type(s) is PreserveExternal for s in steps) == 1
+
+
+def _mixed_preservation(last, *, move=False):
+    stage = ScratchRole.STAGING
+    tail = ScratchRole.ANCHOR if move else stage
+    project = ProjectRoot()
+    h = _THIRD_FILE
+    compiled = compile_spec(build_spec(
+        consumer_tag="cnsmr", intent_digest=DIGEST,
+        initial_surface={"x": F, "y": ABSENT},
+        final_surface={"x": ABSENT, "y": h} if move else {"x": h, "y": G},
+        effects=(
+            ReplaceFile("e1", "x", F, G),
+            ReplaceFile("e2", "x", G, h),
+            MoveNoClobber("e3", "x", "y", h) if move else CreateFileNoClobber("e3", "y", G),
+        ),
+    ))
+    x = ObservedFile(h, EntryIdentity())
+    y = ObservedFile(_EXTERNAL_FILE, EntryIdentity())
+    original = ObservedFile(F, EntryIdentity())
+    topology = RecoveryTopology(parents=tuple(
+        TopologyParent(node, project) for node in (
+            PersistentNode("x"), PersistentNode("y"), ScratchNode("e1", stage),
+            ScratchNode("e2", stage), ScratchNode("e3", tail),
+        )
+    ))
+    source = build_recovery_snapshot(
+        compiled=compiled, topology=topology, transaction_state=TransactionState.APPLYING,
+        commit_decision=CommitDecision.UNCOMMITTED, rollback_result=None, halt_diagnostic=None,
+        active=True,
+        journals=(
+            EffectJournalState("e1", JournalState.DONE),
+            EffectJournalState("e2", JournalState.DONE),
+            EffectJournalState("e3", last),
+        ),
+        persistent_observations=(PersistentObservation("x", x), PersistentObservation("y", y)),
+        scratch_observations=(
+            ScratchObservation("e1", stage, original, None),
+            ScratchObservation("e2", stage, ObservedFile(G, EntryIdentity()), None),
+            ScratchObservation("e3", tail, x if move else OBSERVED_ABSENT, None),
+        ),
     )
+    return source, (PersistentObservation("x", original), PersistentObservation("y", y))
+
+
+@pytest.mark.parametrize("last,move", [
+    (JournalState.PENDING, False), (JournalState.STARTED, False), (JournalState.STARTED, True),
+])
+def test_preservation_with_repeated_paths_and_shared_move_source(last, move):
+    source, live = _mixed_preservation(last, move=move)
+    tail = JournalState.PENDING if last is JournalState.PENDING else JournalState.PRESERVED
+    plan = _check_preservation_cuts(source, live, (JournalState.UNDONE, JournalState.UNDONE, tail))
+    if last is JournalState.PENDING:
+        assert not any(type(s) is TransitionEffectState and s.effect_id == "e3" for s in plan.steps)
+    assert any(type(s) is TransformEffectTuple and s.effect_id == "e1" for s in plan.steps)
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_preservation_rejects_an_earlier_transform_of_protected_path(monkeypatch, completed):
+    from dataclasses import replace
+
+    from atoms.core.recovery import HaltReason
+
+    source, _ = _mixed_preservation(JournalState.STARTED, move=True)
+    if completed:
+        plan = classify_recovery(source)
+        assert type(plan) is ActionPlan
+        end = next(i for i, step in enumerate(plan.steps, 1)
+                   if type(step) is TransitionEffectState and step.to_state is JournalState.PRESERVED)
+        source = reduce_recovery_plan_prefix(source, plan, end)
+    real = classifier_module.classify_effect
+
+    def propose_overlap(snapshot, index, frontiers):
+        # Model a later refusal protecting x too. The earlier exchange must never run.
+        decision = real(snapshot, index, frontiers)
+        if index != 2:
+            return decision
+        return replace(decision, steps=tuple(
+            PreserveExternal((PersistentNode("x"),)) if type(step) is PreserveExternal else step
+            for step in decision.steps
+        ))
+
+    monkeypatch.setattr(classifier_module, "classify_effect", propose_overlap)
+    rejected = classify_recovery(source)
+    assert type(rejected) is HaltPlan
+    assert rejected.diagnostic.reason is HaltReason.EFFECT_TUPLE_UNATTRIBUTABLE
+    assert rejected.diagnostic.effect_id == "e2"
+    assert len(rejected.steps) == 1 and type(rejected.steps[0]) is TransitionTransactionState
+
+
+@pytest.mark.parametrize("journal", [JournalState.PRESERVING, JournalState.PRESERVED])
+def test_preservation_cannot_authorize_hostile_evidence(journal):
+    from atoms.core.recovery import HaltReason
+    from tests import recovery_support as support
+
+    cases = [
+        support.make_create_file_case("absent", "post", journal),
+        support.make_create_file_case("post", "diverged", journal),
+        support.make_replace_case("post", "pre", journal),
+        support.make_replace_case("pre", "absent", journal),
+        support.make_move_case("pre", "external", "pre", "different", journal),
+        support.make_move_case("external", "external", "absent", None, journal),
+        support.make_directory_case("post", "post", "same", False, journal),
+        support.make_directory_case("absent", "post", None, False, journal),
+        support.make_directory_case("post", "hostile", "different", False, journal),
+    ]
+    if journal is JournalState.PRESERVED:
+        cases.extend([
+            support.make_create_file_case("post", "post", journal),
+            support.make_replace_case("external", "post", journal),
+            support.make_move_case("pre", "external", "pre", "source_anchor_same", journal),
+            support.make_directory_case("post", "post", "different", False, journal),
+        ])
+    for source, _ in cases:
+        plan = classify_recovery(source)
+        assert type(plan) is HaltPlan, source
+        assert plan.diagnostic.reason is HaltReason.EFFECT_TUPLE_UNATTRIBUTABLE
+        halted = apply_recovery_plan(source, plan)
+        assert halted.persistent_observations == source.persistent_observations
+        assert halted.scratch_observations == source.scratch_observations
+        assert classify_recovery(halted).steps == ()
+
+
+def test_preservation_requires_empty_work():
+    from atoms.core.recovery import HaltReason
+    from tests.recovery_support import make_directory_case
+
+    source, _ = make_directory_case("post", "post", "different", True, JournalState.PRESERVING)
+    plan = classify_recovery(source)
+    assert type(plan) is HaltPlan
+    assert plan.diagnostic.reason is HaltReason.DIRECTORY_NOT_EMPTY
+
+
+def test_preservation_keeps_unmarked_matching_creation_on_ordinary_undo():
+    from tests import recovery_support as support
+
+    for journal in (JournalState.STARTED, JournalState.UNDO_STARTED):
+        for source, _ in (
+            support.make_create_file_case("post", "absent", journal),
+            support.make_directory_case("post", "absent", None, False, journal),
+        ):
+            terminal = apply_recovery_plan(source, classify_recovery(source))
+            assert terminal.persistent_observations[0].entry == OBSERVED_ABSENT
+            assert terminal.journals[0].state is JournalState.UNDONE
+            assert terminal.rollback_result is RollbackResult.RESTORED
+
+
+def test_preservation_does_not_excuse_unrelated_undone_drift():
+    from atoms.core.recovery import HaltReason
+    from atoms.core.recovery.reducer import _rebuild
+
+    source, _ = _mixed_preservation(JournalState.STARTED)
+    plan = classify_recovery(source)
+    assert type(plan) is ActionPlan
+    prefix = reduce_recovery_plan_prefix(source, plan, len(plan.steps) - 2)
+    assert prefix.journals[1].state is JournalState.UNDONE
+    drifted = _rebuild(prefix, persistent=(
+        PersistentObservation("x", ObservedFile(G, EntryIdentity())),
+        prefix.persistent_observations[1],
+    ))
+    halt = classify_recovery(drifted)
+    assert type(halt) is HaltPlan
+    assert halt.diagnostic.reason is HaltReason.EFFECT_TUPLE_UNATTRIBUTABLE
+
+
+def test_preservation_detects_a_change_of_identity_at_equal_state():
+    from dataclasses import replace
+
+    from atoms.core.recovery.journal import reconstruct_frontiers
+    from tests.recovery_support import make_replace_case
+
+    source, _ = make_replace_case("post", "pre", JournalState.DONE)
+    proposal = classify_effect(source, 0, reconstruct_frontiers(source))
+    transform = proposal.steps[0]
+    assert type(transform) is TransformEffectTuple
+    after = replace(transform.result_after, persistent=(
+        PersistentObservation("a.txt", ObservedFile(G, EntryIdentity())),
+    ))
+    decision = replace(proposal, steps=(replace(transform, result_after=after), *proposal.steps[1:]))
+    assert classifier_module._changes_protected_entry(decision, {"a.txt"})

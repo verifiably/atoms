@@ -14,6 +14,7 @@ from atoms.core.effects import (
     occurrences,
 )
 from atoms.core.errors import ProtocolError
+from atoms.core.recovery.journal import preservation_eligible
 from atoms.core.recovery.model import (
     CommitDecision,
     DiagnosticIdentityRelation,
@@ -278,7 +279,22 @@ def _transition_effect(
     index = matching[0]
     if snapshot.journals[index].state is not step.from_state:
         raise ProtocolError("effect transition does not match current journal state")
-    if (step.from_state, step.to_state) not in _EFFECT_RECOVERY_EDGES:
+    edge = (step.from_state, step.to_state)
+    effect = snapshot.compiled.spec.effects[index]
+    preserving = (
+        snapshot.transaction_state is TransactionState.ROLLING_BACK
+        and snapshot.commit_decision is CommitDecision.UNCOMMITTED
+        and preservation_eligible(effect)
+        and (
+            edge in {
+                (JournalState.STARTED, JournalState.PRESERVING),
+                (JournalState.PRESERVING, JournalState.PRESERVED),
+            }
+            or edge == (JournalState.UNDO_STARTED, JournalState.PRESERVING)
+            and type(effect) in {MoveNoClobber, CreateDirectory}
+        )
+    )
+    if edge not in _EFFECT_RECOVERY_EDGES and not preserving:
         raise ProtocolError("effect transition is not an allowed recovery edge")
 
     journals = tuple(
@@ -943,11 +959,11 @@ def _construction_relation_required(
     persistent_by_path: Mapping[str, ObservedEntry],
     scratch: ScratchObservation,
 ) -> bool:
-    if journal is not JournalState.STARTED or type(scratch.entry) is not ObservedFile:
+    if type(scratch.entry) is not ObservedFile:
         return False
     if type(effect) is CreateFileNoClobber:
-        return True
-    if type(effect) is ReplaceFile:
+        return journal in {JournalState.STARTED, JournalState.PRESERVING}
+    if type(effect) is ReplaceFile and journal is JournalState.STARTED:
         try:
             live = persistent_by_path[effect.path]
         except KeyError as exc:
