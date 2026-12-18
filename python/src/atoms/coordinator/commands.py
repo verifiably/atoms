@@ -1488,7 +1488,8 @@ def migrate_root_to_lifecycle_v3(
             and lifecycle_row.origin == "migration-v2"
             and view.state is LifecycleState.WRITABLE
         ):
-            return  # the no-write exact retry of the matching migration
+            _migrate_locked(backend, root_canonical, metadata_root, storage, version=SCHEMA_VERSION)
+            return
         raise PreconditionRefused(
             "this store already carries the version-3 lifecycle; migration "
             "accepts only the exact pre-lifecycle version 2"

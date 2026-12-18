@@ -25,6 +25,7 @@ import secrets
 import sqlite3
 import stat
 import urllib.parse
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from typing import NewType, cast
 
@@ -1417,41 +1418,61 @@ def _write_upgrade(db: sqlite3.Connection, version: int, machine_id: str, root_p
 
 def _migrate_store(lock: HeldProjectLock, root_path: str, version: int) -> None:
     """Keep admission, existing-only open and atomic rebuild under the same lock."""
-    from contextlib import closing
-
     machine_id = _read_machine_identity()
-    original = _database_stat(lock.metadata_root_fd)
-    if original is None:
+    if _database_stat(lock.metadata_root_fd) is None:
         raise PreconditionRefused("no metadata store to migrate")
     try:
-        with closing(_open_read_only(lock.metadata_root_fd, lock.metadata_root_path)) as reader:
-            actual = reader.execute("PRAGMA user_version").fetchone()[0]
-            if version == 3 and actual == 2:
-                _validate_migration_source(reader, 2, upgrading=False)
-                raise PreconditionRefused("use migrate_root_to_lifecycle_v3 for version 2")
-            if version == 3 and actual == SCHEMA_VERSION:
-                _check_source(reader, actual, machine_id, root_path)
-                return
-            _check_source(reader, version, machine_id, root_path)
-
-        _require_same_database(lock, original)
-        with closing(_open_writable_store(lock.metadata_root_path)) as db:
-            db.execute("PRAGMA synchronous = FULL")
-            db.execute("PRAGMA foreign_keys = ON")
-            if (
-                db.execute("PRAGMA journal_mode").fetchone() != ("wal",)
-                or db.execute("PRAGMA synchronous").fetchone() != (2,)
-                or db.execute("PRAGMA foreign_keys").fetchone() != (1,)
-            ):
-                raise MetadataStoreInvalid("migration requires WAL, FULL and foreign keys")
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                _require_same_database(lock, original)
-                _check_source(db, version, machine_id, root_path)
-                _write_upgrade(db, version, machine_id, root_path)
-            except BaseException:
-                if db.in_transaction:
-                    db.rollback()
-                raise
-    except (sqlite3.Error, FileNotFoundError) as caught:
+        with ExitStack() as stack:
+            # Keep the admitted inode allocated across the handoff between SQLite
+            # connections. Close this descriptor only after both handles are closed.
+            fd = lock.backend.open_existing(lock.metadata_root_fd, "atoms.db", nofollow=True)
+            stack.callback(lock.backend.close_fd, fd)
+            original = os.fstat(fd)
+            _require_same_database(lock, original)
+            # SQLite file format write and read versions. Immutable connections
+            # can report DELETE even when the on-disk format is WAL.
+            if os.pread(fd, 2, 18) != b"\x02\x02":
+                raise MetadataStoreInvalid("migration requires a WAL store")
+            _upgrade_pinned(lock, original, version, machine_id, root_path)
+    except (sqlite3.Error, OSError) as caught:
         raise MetadataStoreInvalid(f"cannot upgrade metadata store: {caught}") from caught
+
+
+def _upgrade_pinned(
+    lock: HeldProjectLock, original: os.stat_result, version: int, machine_id: str, root_path: str
+) -> None:
+    with closing(_open_read_only(lock.metadata_root_fd, lock.metadata_root_path)) as reader:
+        actual = reader.execute("PRAGMA user_version").fetchone()[0]
+        if version == 3 and actual == 2:
+            _validate_migration_source(reader, 2, upgrading=False)
+            raise PreconditionRefused("use migrate_root_to_lifecycle_v3 for version 2")
+        if version == SCHEMA_VERSION or (version == 3 and actual == SCHEMA_VERSION):
+            _check_source(reader, SCHEMA_VERSION, machine_id, root_path)
+            if version == SCHEMA_VERSION:
+                # Only the lifecycle operator passes a retry-only current version.
+                row = load_root_lifecycle(reader)
+                if row is None or row.origin != "migration-v2" or row.state != "writable":
+                    raise PreconditionRefused("expected an existing migration-v2 grant")
+            _require_same_database(lock, original)
+            return
+        _check_source(reader, version, machine_id, root_path)
+
+    _require_same_database(lock, original)
+    with closing(_open_writable_store(lock.metadata_root_path)) as db:
+        db.execute("PRAGMA synchronous = FULL")
+        db.execute("PRAGMA foreign_keys = ON")
+        if (
+            db.execute("PRAGMA journal_mode").fetchone() != ("wal",)
+            or db.execute("PRAGMA synchronous").fetchone() != (2,)
+            or db.execute("PRAGMA foreign_keys").fetchone() != (1,)
+        ):
+            raise MetadataStoreInvalid("migration requires WAL, FULL and foreign keys")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _require_same_database(lock, original)
+            _check_source(db, version, machine_id, root_path)
+            _write_upgrade(db, version, machine_id, root_path)
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise

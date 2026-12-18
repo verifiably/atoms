@@ -887,3 +887,46 @@ def test_upgrade_rechecks_before_ddl(coordinator_on, monkeypatch, change):
         assert not path.exists()
     else:
         assert _logical(path)[0] == 3
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_migration_pins_unlinked_source_through_writer_open(coordinator_on, monkeypatch, version):
+    from atoms.coordinator import lifecycle
+    from atoms.store.errors import MetadataStoreInvalid
+
+    args = coordinator_on()
+    path = _vintage(args, monkeypatch, version)
+    real = lifecycle._open_writable_store
+    original = path.stat()
+
+    def replace_unlinked(metadata):
+        contents = path.read_bytes()
+        path.unlink()
+        path.write_bytes(contents)
+        with closing(sqlite3.connect(path)) as db, db:
+            _insert_rollback(db, "done")
+        return real(metadata)
+
+    monkeypatch.setattr(lifecycle, "_open_writable_store", replace_unlinked)
+    with pytest.raises(MetadataStoreInvalid, match="replaced"):
+        (_migrate if version == 2 else _upgrade)(*args)
+    assert not os.path.samestat(original, path.stat())
+    assert _logical(path)[0] == version
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_migration_retry_requires_wal_without_writing(coordinator_on, monkeypatch, version):
+    from atoms.coordinator import lifecycle
+    from atoms.store.errors import MetadataStoreInvalid
+
+    args = coordinator_on()
+    path = _vintage(args, monkeypatch, version)
+    migrate = _migrate if version == 2 else _upgrade
+    migrate(*args)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    before = _metadata_entries(args[2])
+    monkeypatch.setattr(lifecycle, "_open_writable_store", lambda *_: pytest.fail("retry wrote"))
+    with pytest.raises(MetadataStoreInvalid, match="WAL"):
+        migrate(*args)
+    assert _metadata_entries(args[2]) == before

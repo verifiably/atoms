@@ -120,7 +120,9 @@ Lifecycle commands:
   missing carrier, runs recovery or edits the chain. A valid matching version 4 retry writes nothing.
 
 Before conversion, coordinate all readers, back up the database with its sidecars and rehearse
-on copies. Older engines reject version 4. Both commands validate the exact historical catalog,
+on copies. Older engines reject version 4. Both operators check the persisted WAL format even
+on read-only retries. During upgrades they pin the original database file across the handoff
+between the reader and writer. Both commands validate the exact historical catalog,
 records and diagnostic journal domains before changing the store. Corruption raises
 `MetadataStoreInvalid`. An active `ROLLING_BACK` with `UNDO_STARTED` or `UNDONE` refuses pending operator inspection because a prior
 recovery may already have discarded preservation evidence. The next recovering lease resolves any other valid active transaction.
@@ -216,7 +218,8 @@ compile_spec(spec)
     `TransactionHalted` if classification returns `HaltPlan`).
 
 The Store can reuse a successful full coherence check for a subsequent write that changes only one
-journal row of the same present, non-halted transaction with no halt diagnostic. After acquiring the
+journal row of the same present, nonterminal, non-halted transaction with no halt diagnostic.
+Journal writes on `COMMITTED` and `ROLLED_BACK` always take the full check. After acquiring the
 SQLite writer lock it checks the private connection identity, data version, main and temporary schema
 versions, and total row changes. It verifies one typed journal mutation, exactly one changed row,
 and unchanged schema versions at the barrier. The checked schema has the expected tables and
