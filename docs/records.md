@@ -1,6 +1,6 @@
 # Records and On-Disk Formats
 
-Type: data model; document types 1. `atoms` enforces `TransactionSpec` `schema_version` `2` at admission and SQLite `user_version` `3` (`application_id` `0x61746d73`, `"atms"`, with `migrate_root_to_lifecycle_v3` upgrading a clean `user_version` `2` store to `3`) on `atoms.db`; the `.#~chain/<sha256>` entry JSON envelopes are currently unversioned, while three root-creation documents carry enforced domains: the temporary `<project_root>/.#~root-claim` (`atoms.root-claim.v1`), the stored operation request (`atoms.root-operation.v1`), and the stored root snapshots (`atoms.root-snapshot.v1`). Approval evidence and halt diagnostics carry no version of their own. This document defines the durable on-disk structures and canonical encodings that [protocol.md](protocol.md) reads and mutates under the volume and storage guarantees in [durability.md](durability.md).
+Type: data model; document types 1. `atoms` enforces `TransactionSpec` `schema_version` `2` at admission and SQLite `user_version` `4` (`application_id` `0x61746d73`, `"atms"`) on `atoms.db`; the `.#~chain/<sha256>` entry JSON envelopes are currently unversioned, while three root-creation documents carry enforced domains: the temporary `<project_root>/.#~root-claim` (`atoms.root-claim.v1`), the stored operation request (`atoms.root-operation.v1`), and the stored root snapshots (`atoms.root-snapshot.v1`). Approval evidence and halt diagnostics carry no version of their own. This document defines the durable on-disk structures and canonical encodings that [protocol.md](protocol.md) reads and mutates under the volume and storage guarantees in [durability.md](durability.md).
 
 ## Roots and reserved names
 
@@ -239,7 +239,7 @@ with `PendingUnresolved`. Detached `capture_states` does not check the chain.
 
 `<metadata_root>/atoms.db` is a SQLite 3 database configured with `PRAGMA journal_mode = WAL`,
 `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `PRAGMA application_id = 0x61746d73`
-(`1635020147`, ASCII `"atms"`), and `PRAGMA user_version = 3` (`SCHEMA_VERSION = 3` in
+(`1635020147`, ASCII `"atms"`), and `PRAGMA user_version = 4` (`SCHEMA_VERSION = 4` in
 `atoms.store.schema`). Opening a store with a mismatched `application_id`, a non-WAL journal
 mode, an unknown `user_version`, or missing/extra tables, columns, or triggers raises
 `MetadataStoreInvalid`. All six tables use SQLite `STRICT` typing:
@@ -247,11 +247,16 @@ mode, an unknown `user_version`, or missing/extra tables, columns, or triggers r
 | Table | Primary key | Columns and `CHECK` constraints (`atoms.store.schema`) | Purpose |
 |---|---|---|---|
 | `transaction_record` | `txid TEXT` | `spec_json TEXT NOT NULL`, `state TEXT NOT NULL` (`'prepared'`, `'applying'`, `'applied'`, `'committed'`, `'rolling_back'`, `'rolled_back'`, `'halted'`), `committed TEXT NOT NULL` (`'uncommitted'`, `'committed'`), `rollback_result TEXT` (`'restored'`, `'external_drift_preserved'`), `halt_diagnostic TEXT`, `registration_digest TEXT`, `settlement_digest TEXT`, `approval_evidence TEXT NOT NULL`, `assembly_halt TEXT` | Durable transaction state machine, canonical `TransactionSpec` (`spec_json`), encoded project approval evidence, chain linkage digests, and halt diagnostics. |
-| `effect` | `(txid, effect_id)` | `txid TEXT NOT NULL REFERENCES transaction_record(txid)`, `effect_id TEXT NOT NULL`, `variant TEXT NOT NULL` (`'create_directory'`, `'create_file_no_clobber'`, `'delete_path'`, `'move_no_clobber'`, `'replace_file'`), `journal_state TEXT NOT NULL` (`'done'`, `'pending'`, `'started'`, `'undone'`, `'undo_started'`) | Per-effect execution and rollback journal (`pending -> started -> done` and `undo_started -> undone`). |
+| `effect` | `(txid, effect_id)` | `txid TEXT NOT NULL REFERENCES transaction_record(txid)`, `effect_id TEXT NOT NULL`, `variant TEXT NOT NULL` (`'create_directory'`, `'create_file_no_clobber'`, `'delete_path'`, `'move_no_clobber'`, `'replace_file'`), `journal_state TEXT NOT NULL` (`'done'`, `'pending'`, `'started'`, `'undone'`, `'undo_started'`, `'preserving'`, `'preserved'`) | Per-effect execution and rollback journal (`pending -> started -> done` and either `undo_started -> undone` or `preserving -> preserved`). |
 | `blob` | `digest TEXT` | `byte_len INTEGER NOT NULL CHECK (byte_len >= 0)` | Index of content-addressed regular-file contents, one row for every file state named by a stored spec (preimages and postimages), stored under `<metadata_root>/blobs/sha256/<64-hex>` (keyed in `blob` as `sha256:<64-hex>`). |
 | `active` | `singleton INTEGER` | `CHECK (singleton = 0)`, `txid TEXT NOT NULL REFERENCES transaction_record(txid)` | Single-row pointer (`singleton = 0`) naming the currently active transaction; cleared only when `DetachActive` (`persist_detach`) completes. |
 | `root_lifecycle` | `singleton INTEGER` | `CHECK (singleton = 0)`, `state TEXT NOT NULL` (`'writable'`, `'read-only-serviceable'`, `'read-only-unserviceable'`), `machine_id TEXT NOT NULL` (32-hex `/etc/machine-id`), `root_path TEXT NOT NULL`, `origin TEXT NOT NULL` (`'register'`, `'replicate'`, `'fork'`, `'read-serviceability'`, `'migration-v2'`) | Binds `metadata_root` to `(machine_id, root_path)` and records the root's lifecycle state and creation origin. |
 | `root_operation` | `singleton INTEGER` | `CHECK (singleton = 0)`, `operation_id TEXT NOT NULL`, `kind TEXT NOT NULL` (`'register'`, `'replicate'`, `'fork'`), `phase TEXT NOT NULL` (`'recorded'`, `'source-snapshot-durable'`, `'tree-durable'`, `'complete'`), `request_json TEXT NOT NULL`, `request_hash TEXT NOT NULL`, `source_snapshot_json TEXT`, `destination_snapshot_json TEXT`, `genesis_digest TEXT` | Crash-recovery journal for multi-step `register_root`, `replicate_root`, and `fork_root` operations. |
+
+Version 4 changes only the effect journal domain from version 3. Historical versions 2 and 3
+allow the original five values on disk and in both halt diagnostic vectors. The explicit
+[upgrade commands](protocol.md#root-lifecycle) rebuild the effect table atomically. Normal opens
+reject either version. A version 3 engine cannot read version 4.
 
 ### Recorded evidence
 
@@ -364,4 +369,9 @@ Schema triggers and `CHECK` constraints enforce these on every write:
 Loading a record, and committing any write that takes the full check, also requires that the stored
 spec is canonical and compiles, that the `effect` rows match it, that every file state it names has
 a `blob` row of the declared length, and that `rollback_result` is set exactly when the state is
-`rolled_back`. A failure raises `MetadataStoreInvalid` on load and `ProtocolError` before a commit.
+`rolled_back`. A terminal record with preservation markers must be uncommitted and
+`rolled_back` with `external_drift_preserved`. In spec order the completed prefix contains only
+`undone` and `preserved`, followed only by `pending`. Only a replacement with distinct states,
+a file creation, a move or a directory creation may carry a preservation marker. Terminal
+journal writes always take the full check. These rules apply before chain reconciliation.
+A failure raises `MetadataStoreInvalid` on load and `ProtocolError` before a commit.

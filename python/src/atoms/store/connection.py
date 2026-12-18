@@ -406,6 +406,10 @@ def classify(connection: sqlite3.Connection) -> Verdict:
                 "migrates it. migrate_root_to_lifecycle_v3 is its only "
                 "transition to this build's schema"
             )
+        if user_version == 3:
+            raise MetadataStoreInvalid(
+                "version 3 requires explicit upgrade with migrate_root_to_store_v4"
+            )
         if user_version != SCHEMA_VERSION:
             raise MetadataStoreInvalid(
                 f"incompatible store version {user_version}; this build knows "
@@ -517,7 +521,11 @@ class _JournalProof:
 def _seed_journal_proof(connection: sqlite3.Connection, txid: str) -> _JournalProof | None:
     with translated("reading journal proof record state"):
         row = connection.execute(_SELECT_PROOF_STATE, (txid,)).fetchone()
-    if row is None or row[0] == TransactionState.HALTED.value or row[1]:
+    if row is None or row[1] or row[0] in {
+        TransactionState.HALTED.value,
+        TransactionState.COMMITTED.value,
+        TransactionState.ROLLED_BACK.value,
+    }:
         return None
     if _catalog(connection) != EXPECTED_CATALOG:
         return None

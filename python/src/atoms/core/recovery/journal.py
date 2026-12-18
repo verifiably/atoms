@@ -4,6 +4,13 @@ from dataclasses import dataclass
 from enum import Enum
 
 from atoms.core.compiler import CompiledSpec
+from atoms.core.effects import (
+    CreateDirectory,
+    CreateFileNoClobber,
+    Effect,
+    MoveNoClobber,
+    ReplaceFile,
+)
 from atoms.core.errors import ProtocolError
 from atoms.core.fingerprint import PathState
 from atoms.core.recovery.model import (
@@ -12,6 +19,7 @@ from atoms.core.recovery.model import (
     HaltDiagnostic,
     HaltReason,
     JournalState,
+    RollbackResult,
     TransactionState,
 )
 from atoms.core.recovery.snapshot import RecoverySnapshot
@@ -124,10 +132,42 @@ def _rolled_back_language(states: tuple[JournalState, ...]) -> bool:
         if state is JournalState.PENDING:
             pending = True
             continue
-        if state is JournalState.UNDONE and not pending:
+        if state in {JournalState.UNDONE, JournalState.PRESERVED} and not pending:
             continue
         return False
     return True
+
+
+def preservation_eligible(effect: Effect) -> bool:
+    if isinstance(effect, ReplaceFile):
+        return effect.pre != effect.post
+    return type(effect) in {CreateFileNoClobber, MoveNoClobber, CreateDirectory}
+
+
+def preservation_coherent(
+    effects: tuple[Effect, ...],
+    states: tuple[JournalState, ...],
+    state: TransactionState,
+    decision: CommitDecision,
+    result: RollbackResult | None,
+) -> bool:
+    """Check markers in spec order, after journal coverage has been established."""
+    marked = {JournalState.PRESERVING, JournalState.PRESERVED}
+    if marked.isdisjoint(states):
+        return True
+    if any(
+        journal in marked and not preservation_eligible(effect)
+        for effect, journal in zip(effects, states, strict=True)
+    ):
+        return False
+    if state not in {TransactionState.COMMITTED, TransactionState.ROLLED_BACK}:
+        return True
+    return (
+        state is TransactionState.ROLLED_BACK
+        and decision is CommitDecision.UNCOMMITTED
+        and result is RollbackResult.EXTERNAL_DRIFT_PRESERVED
+        and _rolled_back_language(states)
+    )
 
 
 def _compatible_commit_decision(

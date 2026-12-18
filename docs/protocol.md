@@ -55,13 +55,18 @@ identity. It does not examine `.#~root-claim` or the operation phase, so command
 | `WRITABLE` | The `root_lifecycle` row matches this host and path and stores `writable`. |
 | `READ_ONLY_SERVICEABLE` | The row matches and stores `read-only-serviceable`: a granted replica or a cold-admitted tree. |
 | `READ_ONLY_UNSERVICEABLE` | The row matches and stores `read-only-unserviceable`: a completed replica awaiting its grant, or a `register`, `replicate`, or `fork` whose operation is not `complete`. Every `user_version = 2` store also reads as this state, with no row. |
-| `METADATA_LESS` | No grant exists. The metadata root is absent; or it holds no lock and no database; or its database is absent, an empty pre-stamp file, or a complete version 3 store with no `root_lifecycle` row (an unstamped copy or an interrupted creation). A claim may still exist. |
+| `METADATA_LESS` | No grant exists. The metadata root is absent; or it holds no lock and no database; or its database is absent, an empty pre-stamp file, or a complete version 4 store with no `root_lifecycle` row (an unstamped copy or an interrupted creation). A claim may still exist. |
 | `BINDING_MISMATCHED` | A `root_lifecycle` row exists, but its `(machine_id, root_path)` is not this host and project path, or the project root is absent. |
 
 A missing grant and a mismatched one are different states: `METADATA_LESS` has no row to compare, and `BINDING_MISMATCHED` has a row naming another host
 or path. Neither an incomplete operation nor a surviving claim produces `BINDING_MISMATCHED`. A database without its lock file, an unknown
 `user_version`, a wrong schema, a surviving non-empty rollback journal, or a WAL without its `-shm` file raises `MetadataStoreInvalid` instead of yielding
 a state. An uncertified volume or an unreadable machine ID raises `CapabilityUnavailable`.
+
+Version 3 raises `MetadataStoreInvalid` with `migrate_root_to_store_v4` guidance before ordinary
+store open or lifecycle classification can return. This includes `read_lifecycle_state`,
+`inspect_chain`, `read_path_state` and `migrate_root_to_lifecycle_v3`. Detached inspection reads
+no carrier. Only the explicit store upgrade reads version 3 for migration.
 
 Outcomes by state, where "refuses" means `PreconditionRefused`:
 
@@ -75,6 +80,7 @@ Outcomes by state, where "refuses" means `PreconditionRefused`:
 | `grant_read_serviceability` | Refuses | Rechecks, writes nothing | Grants when the operation is `complete`; refuses version 2 | Admits an existing chain | Refuses |
 | `register_root` | Accepts only an exact retry of its own registration | Refuses | Resumes its own interrupted registration; otherwise refuses | Registers | Refuses |
 | `migrate_root_to_lifecycle_v3` | Returns unchanged if already migrated; otherwise refuses | Refuses | Migrates version 2; otherwise refuses | Refuses | Refuses |
+| `migrate_root_to_store_v4` | Upgrades version 3 or returns unchanged on version 4 | Same | Same, including incomplete operations. Refuses version 2 with lifecycle migration guidance | Refuses, including missing metadata or database | Refuses |
 
 - A **quiescent read** holds the existing metadata lock and runs no recovery. It requires a complete operation, no `.#~chain/.#~stage`, and a registered
   chain. Otherwise `read_chain` and the copies refuse, and `read_path_state` returns `ReadNotAttempted` with the quiescence prerequisite. `read_chain` and
@@ -105,10 +111,19 @@ Lifecycle commands:
   destination holds: the claim alone before the store is stamped, or the operation row at any phase before `complete`. A metadata-less destination without
   a claim and a completed fork both have no pending operation, so resuming either raises `RootOperationMismatch`. So does a claim that
   disagrees with the row, or a pending operation that is not a fork. A mismatched or version 2 destination refuses.
-- **`migrate_root_to_lifecycle_v3`** — upgrades a `user_version = 2` store to `SCHEMA_VERSION = 3` (`origin = "migration-v2"`, `state =
-  "writable"`) after verifying a well-formed registered `.#~chain/` with no pending staged registration. It validates the source before writing. An active
-  `ROLLING_BACK` with `UNDO_STARTED` or `UNDONE` refuses pending operator inspection because a prior
-  recovery may already have discarded preservation evidence. The next recovering lease resolves any other valid active transaction.
+- **`migrate_root_to_lifecycle_v3`** — upgrades a `user_version = 2` store directly to `SCHEMA_VERSION = 4` (`origin = "migration-v2"`, `state =
+  "writable"`) after verifying a well-formed registered `.#~chain/` with no pending staged registration.
+  A matching writable migration-v2 grant on version 4 permits a read-only retry.
+- **`migrate_root_to_store_v4(backend, root, metadata_root, storage)`** upgrades a version 3 store
+  under its existing metadata lock on the certified volume. It requires a matching host and
+  canonical root binding and preserves the lifecycle and operation rows. It never creates a
+  missing carrier, runs recovery or edits the chain. A valid matching version 4 retry writes nothing.
+
+Before conversion, coordinate all readers, back up the database with its sidecars and rehearse
+on copies. Older engines reject version 4. Both commands validate the exact historical catalog,
+records and diagnostic journal domains before changing the store. Corruption raises
+`MetadataStoreInvalid`. An active `ROLLING_BACK` with `UNDO_STARTED` or `UNDONE` refuses pending operator inspection because a prior
+recovery may already have discarded preservation evidence. The next recovering lease resolves any other valid active transaction.
 
 A fork may bind its source snapshot to a required set of states under a
 project-relative prefix. `required_prefix` uses the same canonical relative

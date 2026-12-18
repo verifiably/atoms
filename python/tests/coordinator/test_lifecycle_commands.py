@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -529,48 +530,6 @@ def test_migration_refuses_a_binding_mismatch(coordinator_on, monkeypatch) -> No
         _migrate(backend, project_root, metadata_root, storage)
 
 
-def test_migration_is_atomic_at_every_catalog_cut(
-    coordinator_on, monkeypatch
-) -> None:
-    from atoms.coordinator import lifecycle
-    from atoms.store.schema import ROOT_LIFECYCLE_V3_STATEMENTS
-
-    real = lifecycle._execute_migration_statement
-
-    for cut_at in range(len(ROOT_LIFECYCLE_V3_STATEMENTS)):
-        ingredients = coordinator_on()
-        _fabricated_v2_vintage(ingredients, monkeypatch)
-        backend, project_root, metadata_root, storage = ingredients
-
-        executed = {"count": 0}
-
-        class CutHere(BaseException):
-            pass
-
-        def cutting(connection, statement, _executed=executed, _cut_at=cut_at):
-            if _executed["count"] == _cut_at:
-                raise CutHere(f"cut before statement {_cut_at}")
-            _executed["count"] += 1
-            real(connection, statement)
-
-        monkeypatch.setattr(lifecycle, "_execute_migration_statement", cutting)
-        with pytest.raises(CutHere):
-            _migrate(backend, project_root, metadata_root, storage)
-        monkeypatch.setattr(lifecycle, "_execute_migration_statement", real)
-
-        # The rollback leaves exact v2 with no grant.
-        assert (
-            read_lifecycle_state(backend, project_root, metadata_root, storage)
-            is LifecycleState.READ_ONLY_UNSERVICEABLE
-        )
-        # And the untouched retry migrates.
-        _migrate(backend, project_root, metadata_root, storage)
-        assert (
-            read_lifecycle_state(backend, project_root, metadata_root, storage)
-            is LifecycleState.WRITABLE
-        )
-
-
 def _insert_rollback(connection, journal, *, active=True):
     from atoms.core.canonical import canonical_json
     from tests.fixtures.store.store_support import APPROVAL_EVIDENCE, one_effect_spec
@@ -591,9 +550,8 @@ def test_v2_migration_preserves_ambiguous_evidence(coordinator_on, monkeypatch, 
     ingredients = coordinator_on()
     _fabricated_v2_vintage(ingredients, monkeypatch)
     metadata = ingredients[2]
-    with sqlite3.connect(Path(metadata, "atoms.db")) as db:
+    with closing(sqlite3.connect(Path(metadata, "atoms.db"))) as db, db:
         _insert_rollback(db, journal)
-    db.close()
     before = _metadata_entries(metadata)
     with pytest.raises(PreconditionRefused, match="inspection"):
         _migrate(*ingredients)
@@ -607,7 +565,7 @@ def test_v2_migration_rejects_damage_before_ambiguity(coordinator_on, monkeypatc
     ingredients = coordinator_on()
     _fabricated_v2_vintage(ingredients, monkeypatch)
     metadata = ingredients[2]
-    with sqlite3.connect(Path(metadata, "atoms.db")) as db:
+    with closing(sqlite3.connect(Path(metadata, "atoms.db"))) as db, db:
         _insert_rollback(db, "undone")
         if damage == "missing-effect":
             db.execute("DELETE FROM effect")
@@ -624,7 +582,6 @@ def test_v2_migration_rejects_damage_before_ambiguity(coordinator_on, monkeypatc
                 sql for sql in V2_SCHEMA_STATEMENTS
                 if sql.startswith("CREATE TRIGGER trg_evidence_write_once")
             ))
-    db.close()
     before = _metadata_entries(metadata)
     with pytest.raises(MetadataStoreInvalid):
         _migrate(*ingredients)
@@ -633,8 +590,6 @@ def test_v2_migration_rejects_damage_before_ambiguity(coordinator_on, monkeypatc
 
 @pytest.mark.parametrize("version", [2, 3])
 def test_migration_admission_distinguishes_history_from_active(version):
-    from contextlib import closing
-
     from atoms.coordinator import lifecycle
     from atoms.store import schema
 
@@ -656,3 +611,279 @@ def test_migration_admission_distinguishes_history_from_active(version):
             lifecycle._validate_migration_source(db, version)
         db.execute("UPDATE effect SET journal_state='pending'")
         lifecycle._validate_migration_source(db, version)
+
+
+def _v3(ingredients, monkeypatch, *, grant=True):
+    from atoms.coordinator import lifecycle
+    from tests.fixtures.coordinator.lifecycle_support import fabricate_v3_store
+
+    _enable_commands(ingredients, monkeypatch)
+    _, root, metadata, _ = ingredients
+    path = fabricate_v3_store(metadata)
+    Path(metadata, "lock").touch(mode=0o600)
+    if grant:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                "INSERT INTO root_lifecycle VALUES (0, 'writable', ?, ?, 'migration-v2')",
+                (lifecycle._read_machine_identity(), os.path.realpath(root)),
+            )
+    return path
+
+
+@pytest.mark.parametrize("operation", ["read_lifecycle_state", "inspect_chain", "read_path_state",
+                                        "migrate_root_to_lifecycle_v3", "open"])
+def test_v3_requires_explicit_upgrade(coordinator_on, monkeypatch, operation):
+    from atoms.coordinator import commands
+    from atoms.store.connection import classify
+    from atoms.store.errors import MetadataStoreInvalid
+
+    args = coordinator_on()
+    path = _v3(args, monkeypatch)
+    before = _metadata_entries(args[2])
+    with pytest.raises(MetadataStoreInvalid, match="migrate_root_to_store_v4"):
+        if operation == "open":
+            with closing(sqlite3.connect(f"file:{path}?immutable=1", uri=True)) as db:
+                classify(db)
+        elif operation == "read_path_state":
+            commands.read_path_state(*args, path="x")
+        else:
+            getattr(commands, operation)(*args)
+    assert _metadata_entries(args[2]) == before
+
+
+def _upgrade(*args):
+    from atoms.coordinator.commands import migrate_root_to_store_v4
+
+    migrate_root_to_store_v4(*args)
+
+
+def _vintage(args, monkeypatch, version):
+    if version == 3:
+        return _v3(args, monkeypatch)
+    _fabricated_v2_vintage(args, monkeypatch)
+    return Path(args[2], "atoms.db")
+
+
+def _insert_history(db, projected="pending"):
+    from atoms.core.canonical import canonical_json
+    from atoms.core.recovery import EffectJournalState, JournalState
+    from atoms.store.records import encode_diagnostic
+    from tests.fixtures.store.store_support import (
+        APPROVAL_EVIDENCE,
+        matching_diagnostic,
+        one_effect_spec,
+    )
+
+    diagnostic = replace(
+        matching_diagnostic("e1"),
+        projected_journals=(EffectJournalState("e1", JournalState(projected)),),
+    )
+    db.execute(
+        "INSERT INTO transaction_record "
+        "(txid,spec_json,state,committed,registration_digest,approval_evidence,halt_diagnostic) "
+        "VALUES ('history',?,'halted','uncommitted',?,?,?)",
+        (canonical_json(one_effect_spec()), "d" * 64, APPROVAL_EVIDENCE, encode_diagnostic(diagnostic)),
+    )
+    db.execute("INSERT INTO effect VALUES ('history','e1','create_directory','pending')")
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("label", ["preserving", "preserved"])
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_historical_projected_marker_is_damage(coordinator_on, monkeypatch, version, label, ambiguous):
+    from atoms.store.errors import MetadataStoreInvalid
+
+    args = coordinator_on()
+    path = _vintage(args, monkeypatch, version)
+    with closing(sqlite3.connect(path)) as db, db:
+        _insert_history(db, label)
+        if ambiguous:
+            _insert_rollback(db, "undone")
+    before = _metadata_entries(args[2])
+    with pytest.raises(MetadataStoreInvalid, match="historical journal"):
+        (_migrate if version == 2 else _upgrade)(*args)
+    assert _metadata_entries(args[2]) == before
+
+
+@pytest.mark.parametrize("case", [
+    "absent", "empty", "lock", "no-lock", "v2", "no-grant", "host", "path",
+    "foreign", "catalog", "wal", "journal", "uncertified", "undo_started", "undone",
+    "delete-mode", "incomplete-pair",
+])
+def test_upgrade_refusal_is_read_only(coordinator_on, monkeypatch, case):
+    from atoms.coordinator import lifecycle, root
+    from atoms.store.errors import MetadataStoreInvalid
+
+    args = coordinator_on()
+    metadata = Path(args[2])
+    error, message = PreconditionRefused, None
+    if case == "v2":
+        _vintage(args, monkeypatch, 2)
+        message = "migrate_root_to_lifecycle_v3"
+    elif case in {"absent", "empty", "lock"}:
+        _enable_commands(args, monkeypatch)
+        if case != "lock":
+            (metadata / "lock").unlink()
+        if case == "absent":
+            metadata.rmdir()
+    else:
+        path = _v3(args, monkeypatch, grant=case not in {"no-grant", "incomplete-pair"})
+        if case == "no-lock":
+            (metadata / "lock").unlink()
+            error = MetadataStoreInvalid
+        elif case == "host":
+            monkeypatch.setattr(lifecycle, "_read_machine_identity", lambda: "f" * 32)
+        elif case == "path":
+            args = (args[0], coordinator_on()[1], *args[2:])
+        elif case == "uncertified":
+            monkeypatch.setattr(root, "CERTIFIED_ALLOWLIST", DurabilityAllowlist(frozenset()))
+            error = CapabilityUnavailable
+        elif case in {"journal", "wal"}:
+            Path(f"{path}-{case}").write_bytes(b"unsafe")
+            error = MetadataStoreInvalid
+        elif case in {"undo_started", "undone"}:
+            with closing(sqlite3.connect(path)) as db, db:
+                _insert_rollback(db, case)
+            message = "inspection"
+        elif case != "no-grant":
+            error = MetadataStoreInvalid
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute({
+                    "foreign": "PRAGMA application_id = 17",
+                    "catalog": "CREATE TABLE stray(x)",
+                    "delete-mode": "PRAGMA journal_mode = DELETE",
+                    "incomplete-pair": "INSERT INTO root_operation VALUES "
+                    "(0,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','register','recorded',"
+                    "'{}','" + hashlib.sha256(b"{}").hexdigest() + "',NULL,NULL,NULL)",
+                }[case])
+    before = _metadata_entries(str(metadata))
+    with pytest.raises(error, match=message):
+        _upgrade(*args)
+    assert metadata.exists() == (case != "absent")
+    assert _metadata_entries(str(metadata)) == before
+
+
+def _logical(path):
+    with closing(sqlite3.connect(path)) as db:
+        return db.execute("PRAGMA user_version").fetchone()[0], tuple(db.iterdump())
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_migration_is_atomic_at_every_catalog_cut(coordinator_on, monkeypatch, version):
+    from atoms.coordinator import lifecycle
+    from atoms.store.connection import classify
+
+    args = coordinator_on()
+    path = _vintage(args, monkeypatch, version)
+    migrate = _migrate if version == 2 else _upgrade
+    with closing(sqlite3.connect(path)) as db, db:
+        _insert_history(db)
+        _insert_rollback(db, "done")
+    original = path.read_bytes()
+    before = _logical(path)
+    tree = _metadata_entries(args[1])
+    real = lifecycle._execute_migration_statement
+    trace = []
+
+    def recording(db, sql, *params):
+        trace.append(sql)
+        return real(db, sql, *params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_execute_migration_statement", recording)
+        migrate(*args)
+    assert trace[-1] == "COMMIT"
+    assert any(sql.startswith("INSERT INTO effect") for sql in trace)
+    assert sum("EXCEPT" in sql for sql in trace) == 2
+    upgraded = _logical(path)
+    assert upgraded[0] == 4
+    with closing(sqlite3.connect(path)) as db:
+        classify(db)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    for table in ("effect", "transaction_record", "active", "root_operation", "root_lifecycle"):
+        if version == 2 and table.startswith("root_"):
+            continue
+        def inserts(snapshot, table=table):
+            return [s for s in snapshot[1] if s.startswith(f'INSERT INTO "{table}"')]
+        assert inserts(before) == inserts(upgraded)
+
+    class Cut(BaseException):
+        pass
+
+    for index in range(len(trace)):
+        path.write_bytes(original)
+        seen = []
+
+        def cutting(db, sql, *params, index=index, seen=seen):
+            if len(seen) == index:
+                raise Cut
+            seen.append(sql)
+            return real(db, sql, *params)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "_execute_migration_statement", cutting)
+            with pytest.raises(Cut):
+                migrate(*args)
+        assert _logical(path) == before
+        assert _metadata_entries(args[1]) == tree
+        migrate(*args)
+        assert _logical(path) == upgraded
+    after = _metadata_entries(args[2])
+    monkeypatch.setattr(lifecycle, "_open_writable_store", lambda *_: pytest.fail("retry wrote"))
+    migrate(*args)
+    assert _metadata_entries(args[2]) == after
+    assert _metadata_entries(args[1]) == tree
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_upgrade_never_grants_or_completes(coordinator_on, monkeypatch, incomplete):
+    from atoms.coordinator import lifecycle
+
+    args = coordinator_on()
+    path = _v3(args, monkeypatch, grant=False)
+    with closing(sqlite3.connect(path)) as db, db:
+        if incomplete:
+            db.execute(
+                "INSERT INTO root_operation VALUES (0,?,'register','recorded','{}',?,NULL,NULL,NULL)",
+                ("a" * 32, hashlib.sha256(b"{}").hexdigest()),
+            )
+            state, origin = "read-only-unserviceable", "register"
+        else:
+            state, origin = "read-only-serviceable", "read-serviceability"
+        db.execute("INSERT INTO root_lifecycle VALUES (0,?,?,?,?)",
+                   (state, lifecycle._read_machine_identity(), os.path.realpath(args[1]), origin))
+    before = _logical(path)
+    _upgrade(*args)
+    assert _read_state(args).value == state
+    assert [s for s in before[1] if s.startswith("INSERT")] == [
+        s for s in _logical(path)[1] if s.startswith("INSERT")
+    ]
+    _upgrade(*args)
+
+
+@pytest.mark.parametrize("change", ["remove", "replace", "new-rollback"])
+def test_upgrade_rechecks_before_ddl(coordinator_on, monkeypatch, change):
+    from atoms.coordinator import lifecycle
+    from atoms.store.errors import MetadataStoreInvalid
+
+    args = coordinator_on()
+    path = _v3(args, monkeypatch)
+    real = lifecycle._open_writable_store
+
+    def changed(metadata):
+        if change == "new-rollback":
+            with closing(sqlite3.connect(path)) as db, db:
+                _insert_rollback(db, "undone")
+        else:
+            saved = path.rename(path.with_suffix(".saved"))
+            if change == "replace":
+                path.write_bytes(saved.read_bytes())
+        return real(metadata)
+
+    monkeypatch.setattr(lifecycle, "_open_writable_store", changed)
+    with pytest.raises(PreconditionRefused if change == "new-rollback" else MetadataStoreInvalid):
+        _upgrade(*args)
+    if change == "remove":
+        assert not path.exists()
+    else:
+        assert _logical(path)[0] == 3

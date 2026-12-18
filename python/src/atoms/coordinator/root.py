@@ -106,6 +106,27 @@ def _lifecycle_view(
     )
 
 
+def _migrate_locked(
+    backend: Backend, root: str, metadata_root: str, storage: StorageProfile, *, version: int
+) -> None:
+    lifecycle._require_root_spelling("root", root)
+    lifecycle._require_root_spelling("metadata_root", metadata_root)
+    lifecycle._require_storage(storage)
+    try:
+        lock = acquire_existing_project_lock(backend, metadata_root)
+    except FileNotFoundError as caught:
+        # Distinguish an absent carrier from a database missing its lock.
+        _lifecycle_view(backend, root, metadata_root, storage)
+        raise PreconditionRefused("no metadata store to migrate") from caught
+    assert lock is not None
+    with lock:
+        root_path = _canonical_root_path(backend, root)
+        if root_path is None:
+            raise PreconditionRefused("migration requires an existing project root")
+        lifecycle._verify_volume(lock.metadata_root_fd, storage, CERTIFIED_ALLOWLIST)
+        lifecycle._migrate_store(lock, root_path, version)
+
+
 def _canonical_root_path(backend: Backend, root: str) -> str | None:
     """The guarded normalized spelling, or None for a root that is not there —
     which can validate no stored binding."""

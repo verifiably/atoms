@@ -29,6 +29,8 @@ class JournalState(Enum):
     DONE = "done"
     UNDO_STARTED = "undo_started"
     UNDONE = "undone"
+    PRESERVING = "preserving"
+    PRESERVED = "preserved"
 
 
 class RollbackResult(Enum):

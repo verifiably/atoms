@@ -317,3 +317,59 @@ def test_same_path_replacements_without_drift_settle_restored_at_every_cut(
         assert record.state is TransactionState.ROLLED_BACK
         assert record.rollback_result is RollbackResult.RESTORED
         assert (root / "d/a").read_bytes() == BEFORE
+
+
+@pytest.mark.parametrize("settlement", ["absent", "appended", "bound"])
+@pytest.mark.parametrize("state,marker", [
+    ("committed", "preserved"), ("rolled_back", "preserving"), ("rolled_back", "preserved"),
+])
+def test_terminal_preservation_checked_before_reconciliation(
+    coordinator_on, leased, state, marker, settlement
+):
+    import sqlite3
+    from contextlib import closing
+
+    from atoms.chain.model import ChainOutcome, SettledEntry
+    from atoms.core.scratch import CHAIN_LEAF
+    from atoms.store.errors import MetadataStoreInvalid
+
+    args = coordinator_on()
+    with leased(args) as lease:
+        txid = _prepare_registered(lease)
+        record = lease._store.read_record(txid)
+        digest = None
+        if settlement != "absent":
+            backend = lease._binding.backend
+            chain_fd = bootstrap_chain(backend, lease._binding.project_root_fd)
+            try:
+                outcome = ChainOutcome.COMMITTED if state == "committed" else ChainOutcome.ROLLED_BACK
+                digest = append_entry(
+                    backend, chain_fd, validate_chain(backend, chain_fd),
+                    SettledEntry(txid, record.registration_digest, outcome),
+                )
+            finally:
+                backend.close_fd(chain_fd)
+
+    path = Path(args[2], "atoms.db")
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "UPDATE transaction_record SET state=?, committed=?, rollback_result=?",
+            (state, "committed", None) if state == "committed"
+            else (state, "uncommitted", "restored"),
+        )
+        db.execute("UPDATE effect SET journal_state=?", (marker,))
+        if settlement == "bound":
+            db.execute("UPDATE transaction_record SET settlement_digest=?", (digest,))
+
+    def evidence():
+        with closing(sqlite3.connect(path)) as db:
+            return (
+                tuple(db.iterdump()),
+                {p.name: p.read_bytes() for p in Path(args[1], CHAIN_LEAF).iterdir()},
+            )
+
+    before = evidence()
+    for _ in range(2):
+        with pytest.raises(MetadataStoreInvalid, match="rollback_result"), leased(args):
+            pytest.fail("invalid terminal accepted")
+        assert evidence() == before

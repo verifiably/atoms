@@ -178,7 +178,7 @@ def test_every_well_formed_state_vector_classifies(
 
 def test_state_vector_generator_is_nonvacuous(generated_snapshots):
     accepted, refused = generated_snapshots.count_three_effect_cases()
-    assert accepted + refused == 3_500
+    assert accepted + refused == 9_604
     assert accepted > 0
     assert refused > 0
 

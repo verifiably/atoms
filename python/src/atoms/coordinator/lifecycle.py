@@ -610,6 +610,10 @@ def _classify_connection(
                 "pre-lifecycle store"
             )
         return CarrierView(LifecycleState.READ_ONLY_UNSERVICEABLE, None, None, 2)
+    if user_version == 3:
+        raise MetadataStoreInvalid(
+            "version 3 requires explicit upgrade with migrate_root_to_store_v4"
+        )
     if user_version != SCHEMA_VERSION:
         raise MetadataStoreInvalid(
             f"incompatible store version {user_version}; this build knows "
@@ -626,17 +630,17 @@ def _classify_connection(
     active_txid = None if active_row is None else active_row[0]
     if lifecycle is None:
         return CarrierView(
-            LifecycleState.METADATA_LESS, None, operation, 3, active_txid
+            LifecycleState.METADATA_LESS, None, operation, SCHEMA_VERSION, active_txid
         )
     if root_path is None or (lifecycle.machine_id, lifecycle.root_path) != (
         machine_id,
         root_path,
     ):
         return CarrierView(
-            LifecycleState.BINDING_MISMATCHED, lifecycle, operation, 3, active_txid
+            LifecycleState.BINDING_MISMATCHED, lifecycle, operation, SCHEMA_VERSION, active_txid
         )
     return CarrierView(
-        LifecycleState(lifecycle.state), lifecycle, operation, 3, active_txid
+        LifecycleState(lifecycle.state), lifecycle, operation, SCHEMA_VERSION, active_txid
     )
 
 
@@ -1236,13 +1240,12 @@ def _copy_tree(
                 dest_backend.close_fd(fd)
 
 
-# --- Serviceability transition and the v2 migration ---
+# --- Serviceability transition and explicit store upgrades ---
 
 
 def _open_writable_store(metadata_root_path: str) -> sqlite3.Connection:
-    connection = sqlite3.connect(
-        os.path.join(metadata_root_path, "atoms.db"), isolation_level=None
-    )
+    quoted = urllib.parse.quote(os.path.join(metadata_root_path, "atoms.db"))
+    connection = sqlite3.connect(f"file:{quoted}?mode=rw", uri=True, isolation_level=None)
 
     def authorize(action: int, *_rest: object) -> int:
         if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
@@ -1288,18 +1291,22 @@ def _transition_serviceability(metadata_root_path: str) -> None:
 
 
 def _execute_migration_statement(
-    connection: sqlite3.Connection, statement: str
-) -> None:
-    """One migration DDL statement; a seam the atomicity tests cut."""
-    connection.execute(statement)
+    connection: sqlite3.Connection, statement: str, parameters: tuple[str, ...] = ()
+) -> sqlite3.Cursor:
+    """A cut point for each independently fallible migration statement."""
+    return connection.execute(statement, parameters)
 
 
 _OLD_JOURNAL_VALUES = frozenset({"pending", "started", "done", "undo_started", "undone"})
 
 
-def _validate_migration_source(connection: sqlite3.Connection, version: int) -> None:
+def _validate_migration_source(
+    connection: sqlite3.Connection, version: int, *, upgrading: bool = True
+) -> None:
     """Check all historical evidence before deciding whether an operator can proceed."""
-    expected = {2: V2_EXPECTED_CATALOG, 3: V3_EXPECTED_CATALOG}[version]
+    expected = {
+        2: V2_EXPECTED_CATALOG, 3: V3_EXPECTED_CATALOG, SCHEMA_VERSION: EXPECTED_CATALOG,
+    }[version]
     try:
         if (
             connection.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
@@ -1311,7 +1318,7 @@ def _validate_migration_source(connection: sqlite3.Connection, version: int) -> 
             raise MetadataStoreInvalid("migration source failed integrity check")
         if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise MetadataStoreInvalid("migration source has broken references")
-        if version == 3:
+        if version != 2:
             require_root_row_pair(load_root_lifecycle(connection), load_root_operation(connection))
         active = connection.execute("SELECT txid FROM active").fetchone()
         ambiguous = False
@@ -1319,6 +1326,8 @@ def _validate_migration_source(connection: sqlite3.Connection, version: int) -> 
             record = load_record(connection, txid)
             if record is None:
                 raise MetadataStoreInvalid("migration source lost a transaction")
+            if version == SCHEMA_VERSION:
+                continue
             # The SQL CHECK cannot constrain the projected journal inside diagnostic JSON.
             diagnostic = record.halt_diagnostic
             journals = record.journals
@@ -1332,55 +1341,117 @@ def _validate_migration_source(connection: sqlite3.Connection, version: int) -> 
                 )
     except (sqlite3.Error, ValueError) as caught:
         raise MetadataStoreInvalid(f"cannot validate migration source: {caught}") from caught
-    if ambiguous:
+    if upgrading and ambiguous:
         raise PreconditionRefused(
             "interrupted rollback requires operator inspection before migration"
         )
 
 
-def _migrate_v2_store(
-    lock: HeldProjectLock, machine_id: str, root_path: str
-) -> None:
-    """The one explicit v2-to-v3 transition, atomic under BEGIN IMMEDIATE.
+def _rebuild_effect(db: sqlite3.Connection) -> None:
+    from atoms.store.schema import SCHEMA_STATEMENTS
 
-    A failure rolls back to exact v2 with no grant; success is exact v3 with
-    the fresh writable migration binding. No partial catalog survives.
-    """
+    triggers = ("trg_registration_window", "trg_journal_start_gate",
+                "trg_assembly_halt_freezes_journal")
+    for name in triggers:
+        _execute_migration_statement(db, f"DROP TRIGGER {name}")
+    _execute_migration_statement(db, "ALTER TABLE effect RENAME TO old_effect")
+    effect = next(sql for sql in SCHEMA_STATEMENTS if sql.startswith("CREATE TABLE effect "))
+    _execute_migration_statement(db, effect)
+    columns = "txid, effect_id, variant, journal_state"
+    _execute_migration_statement(
+        db, f"INSERT INTO effect ({columns}) SELECT {columns} FROM old_effect"
+    )
+    for left, right in (("old_effect", "effect"), ("effect", "old_effect")):
+        mismatch = _execute_migration_statement(
+            db, f"SELECT {columns} FROM {left} EXCEPT SELECT {columns} FROM {right}"
+        ).fetchone()
+        if mismatch is not None:
+            raise MetadataStoreInvalid("migration changed an effect row")
+    _execute_migration_statement(db, "DROP TABLE old_effect")
+    for sql in SCHEMA_STATEMENTS:
+        if sql.startswith("CREATE TRIGGER ") and sql.split()[2] in triggers:
+            _execute_migration_statement(db, sql)
+
+
+def _require_same_database(lock: HeldProjectLock, original: os.stat_result) -> None:
+    current = _database_stat(lock.metadata_root_fd)
+    path = os.path.join(lock.metadata_root_path, "atoms.db")
+    if (
+        current is None
+        or not os.path.samestat(original, current)
+        or not os.path.samestat(original, os.stat(path, follow_symlinks=False))
+    ):
+        raise MetadataStoreInvalid("migration database was removed or replaced")
+
+
+def _check_source(
+    db: sqlite3.Connection, version: int, machine_id: str, root_path: str
+) -> None:
+    _validate_migration_source(db, version)
+    if version != 2:
+        row = load_root_lifecycle(db)
+        if row is None or (row.machine_id, row.root_path) != (machine_id, root_path):
+            raise PreconditionRefused("upgrade requires a matching lifecycle binding")
+
+
+def _write_upgrade(db: sqlite3.Connection, version: int, machine_id: str, root_path: str) -> None:
     from atoms.store.schema import ROOT_LIFECYCLE_V3_STATEMENTS
 
-    if _database_stat(lock.metadata_root_fd) is None:
+    if version == 2:
+        for statement in ROOT_LIFECYCLE_V3_STATEMENTS:
+            _execute_migration_statement(db, statement)
+        _execute_migration_statement(
+            db, "INSERT INTO root_lifecycle"
+            " (singleton, state, machine_id, root_path, origin)"
+            " VALUES (0, 'writable', ?, ?, 'migration-v2')",
+            (machine_id, root_path),
+        )
+    _rebuild_effect(db)
+    if _execute_migration_statement(db, "PRAGMA foreign_key_check").fetchone() is not None:
+        raise MetadataStoreInvalid("migration broke foreign keys")
+    if _read_catalog(db) != EXPECTED_CATALOG:
+        raise MetadataStoreInvalid("migrated catalog does not match version 4")
+    _execute_migration_statement(db, f"PRAGMA user_version = {SCHEMA_VERSION}")
+    _execute_migration_statement(db, "COMMIT")
+
+
+def _migrate_store(lock: HeldProjectLock, root_path: str, version: int) -> None:
+    """Keep admission, existing-only open and atomic rebuild under the same lock."""
+    from contextlib import closing
+
+    machine_id = _read_machine_identity()
+    original = _database_stat(lock.metadata_root_fd)
+    if original is None:
         raise PreconditionRefused("no metadata store to migrate")
-    reader = _open_read_only(lock.metadata_root_fd, lock.metadata_root_path)
     try:
-        _validate_migration_source(reader, 2)
-    finally:
-        reader.close()
-    connection = _open_writable_store(lock.metadata_root_path)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            _validate_migration_source(connection, 2)
-            for statement in ROOT_LIFECYCLE_V3_STATEMENTS:
-                _execute_migration_statement(connection, statement)
-            connection.execute(
-                "INSERT INTO root_lifecycle"
-                " (singleton, state, machine_id, root_path, origin)"
-                " VALUES (0, 'writable', ?, ?, 'migration-v2')",
-                (machine_id, root_path),
-            )
-            catalog = _read_catalog(connection)
-            if catalog != EXPECTED_CATALOG:
-                raise MetadataStoreInvalid(
-                    "the migrated catalog is not exactly the version-3 schema"
-                )
-            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            connection.execute("COMMIT")
-        except BaseException:
+        with closing(_open_read_only(lock.metadata_root_fd, lock.metadata_root_path)) as reader:
+            actual = reader.execute("PRAGMA user_version").fetchone()[0]
+            if version == 3 and actual == 2:
+                _validate_migration_source(reader, 2, upgrading=False)
+                raise PreconditionRefused("use migrate_root_to_lifecycle_v3 for version 2")
+            if version == 3 and actual == SCHEMA_VERSION:
+                _check_source(reader, actual, machine_id, root_path)
+                return
+            _check_source(reader, version, machine_id, root_path)
+
+        _require_same_database(lock, original)
+        with closing(_open_writable_store(lock.metadata_root_path)) as db:
+            db.execute("PRAGMA synchronous = FULL")
+            db.execute("PRAGMA foreign_keys = ON")
+            if (
+                db.execute("PRAGMA journal_mode").fetchone() != ("wal",)
+                or db.execute("PRAGMA synchronous").fetchone() != (2,)
+                or db.execute("PRAGMA foreign_keys").fetchone() != (1,)
+            ):
+                raise MetadataStoreInvalid("migration requires WAL, FULL and foreign keys")
+            db.execute("BEGIN IMMEDIATE")
             try:
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
-            except sqlite3.DatabaseError:
-                pass
-            raise
-    finally:
-        connection.close()
+                _require_same_database(lock, original)
+                _check_source(db, version, machine_id, root_path)
+                _write_upgrade(db, version, machine_id, root_path)
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+    except (sqlite3.Error, FileNotFoundError) as caught:
+        raise MetadataStoreInvalid(f"cannot upgrade metadata store: {caught}") from caught

@@ -27,7 +27,7 @@ from atoms.core.recovery.model import (
 )
 from atoms.core.recovery.plan import EffectVariant
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 APPLICATION_ID = int.from_bytes(b"atms", "big")
 
 _EnumT = TypeVar("_EnumT", bound=Enum)

@@ -1371,3 +1371,53 @@ def test_corruption_from_a_precommit_coherence_query_is_translated(
             "tx1", one_effect_spec(), approval_evidence=APPROVAL_EVIDENCE
         )
     assert isinstance(caught.value.__cause__, sqlite3.DatabaseError)
+
+
+@pytest.mark.parametrize("terminal,marker", [
+    ("committed", "preserved"), ("rolled_back", "preserving"), ("rolled_back", "preserved"),
+])
+def test_terminal_journal_only_write_cannot_bypass_preservation(opened_store, terminal, marker):
+    _warm_journal(opened_store, _only_spec())
+    with opened_store.transaction() as txn:
+        txn.set_transaction_state("tx1", TransactionState(terminal))
+        if terminal == "rolled_back":
+            txn.set_rollback_result("tx1", RollbackResult.RESTORED)
+        else:
+            txn.set_commit_decision("tx1", CommitDecision.COMMITTED)
+    _write_journal(opened_store)
+    before = opened_store.read_record("tx1")
+    with pytest.raises(ProtocolError, match=RULE_ROLLBACK_RESULT):
+        _write_journal(opened_store, state=JournalState(marker))
+    assert opened_store.read_record("tx1") == before
+
+
+@pytest.mark.parametrize("state", [JournalState.PRESERVING, JournalState.PRESERVED])
+def test_preservation_evidence_on_reopen(opened_store, store_binding, state):
+    _warm_journal(opened_store, _only_spec())
+    diagnostic = replace(
+        matching_diagnostic("only"),
+        journals=(EffectJournalState("only", state),),
+        projected_journals=(EffectJournalState("only", state),),
+    )
+    with opened_store.transaction() as txn:
+        txn.set_transaction_state("tx1", TransactionState.HALTED)
+        txn.set_journal_state("tx1", "only", state)
+        txn.set_halt_diagnostic("tx1", diagnostic)
+    with connection.open_store(store_binding) as reader:
+        loaded = reader.read_record("tx1")
+        assert loaded is not None
+        assert loaded.halt_diagnostic == diagnostic
+
+
+def test_preserved_terminal_needs_completed_vector(opened_store, store_binding):
+    _warm_journal(opened_store, _only_spec())
+    with opened_store.transaction() as txn:
+        txn.set_transaction_state("tx1", TransactionState.ROLLED_BACK)
+        txn.set_rollback_result("tx1", RollbackResult.EXTERNAL_DRIFT_PRESERVED)
+        txn.set_journal_state("tx1", "only", JournalState.PRESERVED)
+    with connection.open_store(store_binding) as reader:
+        loaded = reader.read_record("tx1")
+        assert loaded is not None
+        assert loaded.journals[0].state is JournalState.PRESERVED
+    with pytest.raises(ProtocolError, match=RULE_ROLLBACK_RESULT):
+        _write_journal(opened_store, state=JournalState.PRESERVING)
