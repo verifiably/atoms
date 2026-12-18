@@ -80,7 +80,7 @@ Outcomes by state, where "refuses" means `PreconditionRefused`:
 | `grant_read_serviceability` | Refuses | Rechecks, writes nothing | Grants when the operation is `complete`; refuses version 2 | Admits an existing chain | Refuses |
 | `register_root` | Accepts only an exact retry of its own registration | Refuses | Resumes its own interrupted registration; otherwise refuses | Registers | Refuses |
 | `migrate_root_to_lifecycle_v3` | Returns unchanged if already migrated; otherwise refuses | Refuses | Migrates version 2; otherwise refuses | Refuses | Refuses |
-| `migrate_root_to_store_v4` | Upgrades version 3 or returns unchanged on version 4 | Same | Same, including incomplete operations. Refuses version 2 with lifecycle migration guidance | Refuses, including missing metadata or database | Refuses |
+| `migrate_root_to_store_v4` | Upgrades version 3 or returns unchanged on version 4 | Same | Same, including incomplete operations. Refuses version 2 with lifecycle migration guidance | Raises `MetadataStoreInvalid` for an empty pre-stamp database. Otherwise refuses, including when metadata or the database is absent | Refuses |
 
 - A **quiescent read** holds the existing metadata lock and runs no recovery. It requires a complete operation, no `.#~chain/.#~stage`, and a registered
   chain. Otherwise `read_chain` and the copies refuse, and `read_path_state` returns `ReadNotAttempted` with the quiescence prerequisite. `read_chain` and

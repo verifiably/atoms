@@ -705,6 +705,25 @@ def test_historical_projected_marker_is_damage(coordinator_on, monkeypatch, vers
     assert _metadata_entries(args[2]) == before
 
 
+@pytest.mark.parametrize("shape", ["zero-byte", "empty-wal"])
+def test_upgrade_rejects_pre_stamp_database_without_writing(coordinator_on, monkeypatch, shape):
+    from atoms.store.errors import MetadataStoreInvalid
+
+    args = coordinator_on()
+    _enable_commands(args, monkeypatch)
+    path = Path(args[2], "atoms.db")
+    if shape == "zero-byte":
+        path.touch()
+    else:
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    before = _metadata_entries(args[2])
+    assert _read_state(args) is LifecycleState.METADATA_LESS
+    with pytest.raises(MetadataStoreInvalid):
+        _upgrade(*args)
+    assert _metadata_entries(args[2]) == before
+
+
 @pytest.mark.parametrize("case", [
     "absent", "empty", "lock", "no-lock", "v2", "no-grant", "host", "path",
     "foreign", "catalog", "wal", "journal", "uncertified", "undo_started", "undone",
