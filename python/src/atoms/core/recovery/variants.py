@@ -1403,10 +1403,10 @@ def _at_frontier(
     drifted: list[PersistentNode] = []
     for item in observed.persistent:
         try:
-            expected = frontiers[item.path].expected_state
+            admissible = frontiers[item.path].admissible_states
         except KeyError as exc:
             raise ProtocolError("frontiers are missing an owned path") from exc
-        if _entry_state(item.entry) != expected:
+        if _entry_state(item.entry) not in admissible:
             drifted.append(PersistentNode(item.path))
     return not drifted, tuple(drifted)
 

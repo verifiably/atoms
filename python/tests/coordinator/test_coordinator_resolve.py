@@ -10,20 +10,25 @@ import pytest
 from atoms.chain.append import append_entry, bootstrap_chain
 from atoms.chain.model import GenesisEntry
 from atoms.chain.read import validate_chain
+from atoms.coordinator import recover, transitions
 from atoms.coordinator.admission import admit
 from atoms.coordinator.capture import capture_initial_surface
 from atoms.coordinator.prepare import open_workspace, prepare_transaction
 from atoms.coordinator.recover import _registration_entry
 from atoms.core.compiler import compile_spec
-from atoms.core.effects import MoveNoClobber
+from atoms.core.effects import MoveNoClobber, ReplaceFile
 from atoms.core.fingerprint import ABSENT
-from atoms.core.recovery import JournalState, TransactionState
+from atoms.core.recovery import JournalState, RollbackResult, TransactionState
+from atoms.core.recovery.plan import TransitionEffectState
 from atoms.core.scratch import scratch_leaf
 from atoms.core.spec import build_spec
 from atoms.fs.audit import AuditedBackend
 from tests.fixtures.coordinator.capture_support import DictPayloads, digest_of, state_of, write_project_file
 from tests.fixtures.coordinator.coordinator_support import (
     AFTER,
+    BEFORE,
+    POST,
+    PRE,
     admission_for,
     compiled_creating_a_directory,
     deep_directory_spec,
@@ -220,3 +225,95 @@ def test_foreign_file_at_a_planned_directory_reaches_recovery_classification(
         assert record.state is TransactionState.ROLLED_BACK
         info = os.stat("d", dir_fd=lease._binding.project_root_fd)
         assert info.st_size == 0
+
+
+class _SimulatedCrash(RuntimeError):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("first_landed", "cut"),
+    [
+        (False, None),
+        (False, "e1_undo_started"),
+        (False, "e1_undone"),
+        (True, None),
+        (True, "e1_undo_started"),
+        (True, "e1_after_transform"),
+        (True, "e1_undone"),
+    ],
+)
+def test_same_path_replacements_without_drift_settle_restored_at_every_cut(
+    coordinator_on, leased, monkeypatch, first_landed: bool, cut: str | None
+) -> None:
+    ingredients = coordinator_on()
+    _, project_root, _, _ = ingredients
+    root = Path(project_root)
+    third = b"third"
+    third_state = state_of(third)
+    spec = build_spec(
+        consumer_tag="test",
+        intent_digest=digest_of(b"same-path-replacements"),
+        initial_surface={"d/a": PRE},
+        final_surface={"d/a": third_state},
+        effects=[
+            ReplaceFile("e1", "d/a", PRE, POST),
+            ReplaceFile("e2", "d/a", POST, third_state),
+        ],
+    )
+    with leased(ingredients) as lease:
+        write_project_file(lease, "d/a", BEFORE)
+        approved = admit(lease, compile_spec(spec))
+        with open_workspace(lease, approved) as workspace, capture_initial_surface(
+            lease,
+            approved,
+            workspace,
+            DictPayloads({digest_of(AFTER): AFTER, digest_of(third): third}),
+        ) as captured:
+            prepare_transaction(lease, approved, workspace, captured.manifest)
+        _register(lease, approved)
+        txid = approved.txid
+        with lease._store.transaction() as txn:
+            txn.set_transaction_state(txid, TransactionState.APPLYING)
+            txn.set_journal_state(txid, "e1", JournalState.STARTED)
+            if first_landed:
+                txn.set_journal_state(txid, "e1", JournalState.DONE)
+        if first_landed:
+            write_project_file(lease, "d/a", AFTER)
+            staging_rel = f"d/{scratch_leaf(txid, 'e1', 'staging')}"
+            write_project_file(lease, staging_rel, BEFORE)
+
+    if cut is not None:
+        real_persist = transitions._persist_one
+        real_execute = recover._execute_mutating
+
+        def cutting_persist(lease, active_txid, step):
+            real_persist(lease, active_txid, step)
+            if (
+                type(step) is TransitionEffectState
+                and step.effect_id == "e1"
+                and (
+                    (cut == "e1_undo_started" and step.to_state is JournalState.UNDO_STARTED)
+                    or (cut == "e1_undone" and step.to_state is JournalState.UNDONE)
+                )
+            ):
+                raise _SimulatedCrash
+
+        def cutting_execute(lease, approved_spec, table, auth):
+            real_execute(lease, approved_spec, table, auth)
+            if cut == "e1_after_transform" and auth.step.effect_id == "e1":
+                raise _SimulatedCrash
+
+        with monkeypatch.context() as mp:
+            mp.setattr(transitions, "_persist_one", cutting_persist)
+            mp.setattr(recover, "_execute_mutating", cutting_execute)
+            with pytest.raises(_SimulatedCrash), leased(ingredients):
+                pass
+
+    with leased(ingredients) as lease:
+        assert lease._store.read_active() is None
+        record = lease._store.read_record(txid)
+        assert record is not None
+        assert record.state is TransactionState.ROLLED_BACK
+        assert record.rollback_result is RollbackResult.RESTORED
+        assert (root / "d/a").read_bytes() == BEFORE

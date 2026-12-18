@@ -506,13 +506,12 @@ _EXTERNAL_FILE = FileState(
 )
 
 
-def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
+def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, RollbackResult]:
     """Build a partly applied multi-effect snapshot whose rollback has a PENDING tail.
 
-    Returns `(snapshot, check_exact_rollback_result)`. Distinct-path cases preserve the
-    uninterrupted `rollback_result` at every prefix; same-path cases still settle without
-    a halt to the exact restored surface (the false-drift result gap is tracked
-    separately).
+    Returns `(snapshot, expected_rollback_result)`. Every prefix of the rollback plan
+    must settle without a halt to the exact restored surface and the expected
+    `rollback_result`.
     """
     project = ProjectRoot()
     if name in {"create-done-pending", "create-done-pending-drift"}:
@@ -562,7 +561,12 @@ def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
                 ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
             ),
         )
-        return snapshot, True
+        return (
+            snapshot,
+            RollbackResult.EXTERNAL_DRIFT_PRESERVED
+            if name == "create-done-pending-drift"
+            else RollbackResult.RESTORED,
+        )
 
     if name in {"replace-started-pending", "replace-done-pending"}:
         compiled = compile_spec(
@@ -616,7 +620,7 @@ def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
                 ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
             ),
         )
-        return snapshot, True
+        return snapshot, RollbackResult.RESTORED
 
     if name == "delete-done-pending":
         compiled = compile_spec(
@@ -665,7 +669,7 @@ def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
                 ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
             ),
         )
-        return snapshot, True
+        return snapshot, RollbackResult.RESTORED
 
     if name == "move-done-pending":
         compiled = compile_spec(
@@ -716,7 +720,7 @@ def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
                 ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
             ),
         )
-        return snapshot, True
+        return snapshot, RollbackResult.RESTORED
 
     if name == "mkdir-done-pending":
         compiled = compile_spec(
@@ -766,7 +770,7 @@ def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
                 ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
             ),
         )
-        return snapshot, True
+        return snapshot, RollbackResult.RESTORED
 
     if name == "three-effect-done-done-pending":
         compiled = compile_spec(
@@ -820,7 +824,7 @@ def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
                 ScratchObservation("e3", ScratchRole.STAGING, OBSERVED_ABSENT, None),
             ),
         )
-        return snapshot, True
+        return snapshot, RollbackResult.RESTORED
 
     if name == "three-effect-done-pending-pending":
         compiled = compile_spec(
@@ -870,7 +874,7 @@ def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
                 ScratchObservation("e3", ScratchRole.STAGING, OBSERVED_ABSENT, None),
             ),
         )
-        return snapshot, True
+        return snapshot, RollbackResult.RESTORED
 
     if name in {"same-path-started-pending", "same-path-done-pending"}:
         compiled = compile_spec(
@@ -922,7 +926,99 @@ def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
                 ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
             ),
         )
-        return snapshot, False
+        return snapshot, RollbackResult.RESTORED
+
+    if name == "same-path-three-effect-done-done-pending":
+        compiled = compile_spec(
+            build_spec(
+                consumer_tag="cnsmr",
+                intent_digest=DIGEST,
+                initial_surface={"a.txt": F, "b.txt": ABSENT},
+                final_surface={"a.txt": _THIRD_FILE, "b.txt": G},
+                effects=(
+                    ReplaceFile("e1", "a.txt", F, G),
+                    CreateFileNoClobber("e2", "b.txt", G),
+                    ReplaceFile("e3", "a.txt", G, _THIRD_FILE),
+                ),
+            )
+        )
+        topology = RecoveryTopology(
+            parents=(
+                TopologyParent(PersistentNode("a.txt"), project),
+                TopologyParent(PersistentNode("b.txt"), project),
+                TopologyParent(ScratchNode("e1", ScratchRole.STAGING), project),
+                TopologyParent(ScratchNode("e2", ScratchRole.STAGING), project),
+                TopologyParent(ScratchNode("e3", ScratchRole.STAGING), project),
+            )
+        )
+        snapshot = build_recovery_snapshot(
+            compiled=compiled,
+            topology=topology,
+            transaction_state=TransactionState.APPLYING,
+            commit_decision=CommitDecision.UNCOMMITTED,
+            rollback_result=None,
+            halt_diagnostic=None,
+            active=True,
+            journals=(
+                EffectJournalState("e1", JournalState.DONE),
+                EffectJournalState("e2", JournalState.DONE),
+                EffectJournalState("e3", JournalState.PENDING),
+            ),
+            persistent_observations=(
+                PersistentObservation("a.txt", ObservedFile(G, EntryIdentity())),
+                PersistentObservation("b.txt", ObservedFile(G, EntryIdentity())),
+            ),
+            scratch_observations=(
+                ScratchObservation(
+                    "e1", ScratchRole.STAGING, ObservedFile(F, EntryIdentity()), None
+                ),
+                ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+                ScratchObservation("e3", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+            ),
+        )
+        return snapshot, RollbackResult.RESTORED
+
+    if name == "same-path-create-started-pending":
+        compiled = compile_spec(
+            build_spec(
+                consumer_tag="cnsmr",
+                intent_digest=DIGEST,
+                initial_surface={"a.txt": ABSENT},
+                final_surface={"a.txt": G},
+                effects=(
+                    CreateFileNoClobber("e1", "a.txt", F),
+                    ReplaceFile("e2", "a.txt", F, G),
+                ),
+            )
+        )
+        topology = RecoveryTopology(
+            parents=(
+                TopologyParent(PersistentNode("a.txt"), project),
+                TopologyParent(ScratchNode("e1", ScratchRole.STAGING), project),
+                TopologyParent(ScratchNode("e2", ScratchRole.STAGING), project),
+            )
+        )
+        snapshot = build_recovery_snapshot(
+            compiled=compiled,
+            topology=topology,
+            transaction_state=TransactionState.APPLYING,
+            commit_decision=CommitDecision.UNCOMMITTED,
+            rollback_result=None,
+            halt_diagnostic=None,
+            active=True,
+            journals=(
+                EffectJournalState("e1", JournalState.STARTED),
+                EffectJournalState("e2", JournalState.PENDING),
+            ),
+            persistent_observations=(
+                PersistentObservation("a.txt", OBSERVED_ABSENT),
+            ),
+            scratch_observations=(
+                ScratchObservation("e1", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+                ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+            ),
+        )
+        return snapshot, RollbackResult.RESTORED
 
     raise AssertionError(f"unknown pending-tail case: {name}")
 
@@ -941,16 +1037,19 @@ def _pending_tail_case(name: str) -> tuple[RecoverySnapshot, bool]:
         "three-effect-done-pending-pending",
         "same-path-started-pending",
         "same-path-done-pending",
+        "same-path-three-effect-done-done-pending",
+        "same-path-create-started-pending",
     ],
 )
 def test_every_prefix_of_pending_tail_rollback_reclassifies_without_halting(
     case_name,
 ):
-    source, check_exact_rollback_result = _pending_tail_case(case_name)
+    source, expected_rollback_result = _pending_tail_case(case_name)
     plan = classify_recovery(source)
     assert type(plan) is ActionPlan
     expected_terminal = apply_recovery_plan(source, plan)
     assert expected_terminal.transaction_state is TransactionState.ROLLED_BACK
+    assert expected_terminal.rollback_result is expected_rollback_result
     assert not expected_terminal.active
 
     saw_undo_before_pending = False
@@ -982,9 +1081,60 @@ def test_every_prefix_of_pending_tail_rollback_reclassifies_without_halting(
         assert (
             terminal.scratch_observations == expected_terminal.scratch_observations
         )
-        if check_exact_rollback_result:
-            assert terminal.rollback_result is expected_terminal.rollback_result
+        assert terminal.rollback_result is expected_rollback_result
 
     assert saw_undo_before_pending, (
         f"{case_name} never visited UNDO_STARTED directly before PENDING"
+    )
+
+
+def test_same_path_started_with_external_writer_still_records_external_drift():
+    project = ProjectRoot()
+    compiled = compile_spec(
+        build_spec(
+            consumer_tag="cnsmr",
+            intent_digest=DIGEST,
+            initial_surface={"a.txt": F},
+            final_surface={"a.txt": _THIRD_FILE},
+            effects=(
+                ReplaceFile("e1", "a.txt", F, G),
+                ReplaceFile("e2", "a.txt", G, _THIRD_FILE),
+            ),
+        )
+    )
+    topology = RecoveryTopology(
+        parents=(
+            TopologyParent(PersistentNode("a.txt"), project),
+            TopologyParent(ScratchNode("e1", ScratchRole.STAGING), project),
+            TopologyParent(ScratchNode("e2", ScratchRole.STAGING), project),
+        )
+    )
+    external_entry = ObservedFile(_EXTERNAL_FILE, EntryIdentity())
+    source = build_recovery_snapshot(
+        compiled=compiled,
+        topology=topology,
+        transaction_state=TransactionState.APPLYING,
+        commit_decision=CommitDecision.UNCOMMITTED,
+        rollback_result=None,
+        halt_diagnostic=None,
+        active=True,
+        journals=(
+            EffectJournalState("e1", JournalState.STARTED),
+            EffectJournalState("e2", JournalState.PENDING),
+        ),
+        persistent_observations=(
+            PersistentObservation("a.txt", ObservedFile(G, EntryIdentity())),
+        ),
+        scratch_observations=(
+            ScratchObservation("e1", ScratchRole.STAGING, external_entry, None),
+            ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+        ),
+    )
+    plan = classify_recovery(source)
+    assert type(plan) is ActionPlan
+    terminal = apply_recovery_plan(source, plan)
+    assert terminal.transaction_state is TransactionState.ROLLED_BACK
+    assert terminal.rollback_result is RollbackResult.EXTERNAL_DRIFT_PRESERVED
+    assert terminal.persistent_observations == (
+        PersistentObservation("a.txt", external_entry),
     )

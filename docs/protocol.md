@@ -298,9 +298,9 @@ not listed halts.
 
 | `EffectVariant` | `JournalState` | Live tuple | Decision |
 | ---|---|---|--- |
-| any | `PENDING` | Scratch absent, target in its expected state | No action |
+| any | `PENDING` | Scratch absent, target in an admissible frontier state | No action |
 | any | `PENDING` | Scratch absent, target drifted | Preserve the target |
-| any | `UNDONE` | Scratch absent, target in its expected state | No action |
+| any | `UNDONE` | Scratch absent, target in an admissible frontier state | No action |
 | `replace_file` | `STARTED` | Target `pre`; staging absent, partial, or `post` | Remove any staging |
 | `replace_file` | `STARTED`, `DONE`, `UNDO_STARTED` | Target `post`, staging `pre` | Exchange back, remove staging |
 | `replace_file` | `STARTED` | Target `post`, staging external | Exchange back so the external bytes return to the target, remove staging, preserve |
@@ -323,7 +323,9 @@ not listed halts.
 
 A partial staging file is a strict prefix of the postimage blob. A work directory is attributable when it holds the effect's postimage, or is an empty
 directory with no permissions beyond `0o700`. A directory that recovery would remove but that is not empty halts with `directory_not_empty`. When a
-replacement has equal `pre` and `post`, the target must equal that state and rollback only removes staging.
+replacement has equal `pre` and `post`, the target must equal that state and rollback only removes staging. For `PENDING` and `UNDONE`, a target's
+admissible frontier states are the postimage of the latest prior `DONE` effect on that path, either preimage or postimage of a latest prior `STARTED` or
+`UNDO_STARTED` effect, or the initial surface when no prior effect on the path is `DONE`, `STARTED`, or `UNDO_STARTED`.
 
 Recovery distinguishes four outcomes for evidence it did not expect:
 
@@ -338,9 +340,6 @@ Known gap in a rollback that is itself interrupted: the journal does not record 
 enters `UNDO_STARTED` and before `ROLLED_BACK` is stored, the next recovery can halt on the preserved target. If the target also equals the effect's own
 postimage (a `create_file_no_clobber` file with the same content and mode, or an empty `create_directory` directory with the same mode), it can instead
 remove that target as its own creation and record `restored`.
-
-Known gap in `rollback_result`: `external_drift_preserved` does not prove that another writer changed a path. Recovery can also record it when an effect is
-`STARTED` or `UNDO_STARTED` with its target at its preimage and a later `PENDING` effect uses the same path.
 
 ### Plan execution and halts
 

@@ -1,19 +1,39 @@
 import pytest
 
+from atoms.core.compiler import compile_spec
+from atoms.core.effects import MoveNoClobber, ReplaceFile
 from atoms.core.errors import ProtocolError
+from atoms.core.fingerprint import ABSENT, FileState
 from atoms.core.recovery import (
     OBSERVED_ABSENT,
+    CommitDecision,
+    EffectJournalState,
+    EntryIdentity,
     HaltReason,
     JournalState,
+    ObservedFile,
+    PersistentNode,
+    PersistentObservation,
     PreserveExternal,
+    ProjectRoot,
+    RecoveryTopology,
     RemoveScratch,
+    ScratchNode,
+    ScratchObservation,
+    ScratchRole,
+    TopologyParent,
+    TransactionState,
     TransformEffectTuple,
+    build_recovery_snapshot,
 )
+from atoms.core.recovery.journal import reconstruct_frontiers
 from atoms.core.recovery.variants import (
     EffectDecisionKind,
     classify_committed_cleanup,
     classify_effect,
 )
+from atoms.core.spec import build_spec
+from tests.support import DIGEST, F, G
 
 
 @pytest.mark.parametrize(
@@ -250,6 +270,129 @@ def test_pending_scratch_survivor_halts(pending_scratch_case):
 def test_undone_requires_initial_surface_and_absent_scratch(undone_drift_case):
     snapshot, frontiers = undone_drift_case()
     assert classify_effect(snapshot, 0, frontiers).kind is EffectDecisionKind.HALT
+
+
+@pytest.mark.parametrize(
+    ("first_journal", "second_journal", "live_state", "expected_kind"),
+    [
+        (JournalState.STARTED, JournalState.PENDING, "pre", EffectDecisionKind.NO_ACTION),
+        (JournalState.STARTED, JournalState.PENDING, "post", EffectDecisionKind.NO_ACTION),
+        (JournalState.STARTED, JournalState.PENDING, "external", EffectDecisionKind.PRESERVE_EXTERNAL),
+        (JournalState.UNDO_STARTED, JournalState.PENDING, "pre", EffectDecisionKind.NO_ACTION),
+        (JournalState.UNDO_STARTED, JournalState.PENDING, "post", EffectDecisionKind.NO_ACTION),
+        (JournalState.UNDO_STARTED, JournalState.PENDING, "external", EffectDecisionKind.PRESERVE_EXTERNAL),
+        (JournalState.DONE, JournalState.PENDING, "post", EffectDecisionKind.NO_ACTION),
+        (JournalState.DONE, JournalState.PENDING, "pre", EffectDecisionKind.PRESERVE_EXTERNAL),
+        (JournalState.UNDO_STARTED, JournalState.UNDONE, "pre", EffectDecisionKind.NO_ACTION),
+        (JournalState.UNDO_STARTED, JournalState.UNDONE, "post", EffectDecisionKind.NO_ACTION),
+        (JournalState.UNDO_STARTED, JournalState.UNDONE, "external", EffectDecisionKind.HALT),
+        (JournalState.DONE, JournalState.UNDONE, "post", EffectDecisionKind.NO_ACTION),
+        (JournalState.DONE, JournalState.UNDONE, "pre", EffectDecisionKind.HALT),
+    ],
+)
+def test_pending_and_undone_same_path_use_admissible_frontier_states(
+    first_journal,
+    second_journal,
+    live_state,
+    expected_kind,
+):
+    third = FileState(content_hash="sha256:" + "5" * 64, mode=0o644, byte_len=7)
+    external = FileState(content_hash="sha256:" + "9" * 64, mode=0o600, byte_len=19)
+    state_map = {"pre": F, "post": G, "external": external}
+    compiled = compile_spec(
+        build_spec(
+            consumer_tag="cnsmr",
+            intent_digest=DIGEST,
+            initial_surface={"a.txt": F},
+            final_surface={"a.txt": third},
+            effects=(
+                ReplaceFile("e1", "a.txt", F, G),
+                ReplaceFile("e2", "a.txt", G, third),
+            ),
+        )
+    )
+    project = ProjectRoot()
+    topology = RecoveryTopology(
+        parents=(
+            TopologyParent(PersistentNode("a.txt"), project),
+            TopologyParent(ScratchNode("e1", ScratchRole.STAGING), project),
+            TopologyParent(ScratchNode("e2", ScratchRole.STAGING), project),
+        )
+    )
+    snapshot = build_recovery_snapshot(
+        compiled=compiled,
+        topology=topology,
+        transaction_state=TransactionState.ROLLING_BACK,
+        commit_decision=CommitDecision.UNCOMMITTED,
+        rollback_result=None,
+        halt_diagnostic=None,
+        active=True,
+        journals=(
+            EffectJournalState("e1", first_journal),
+            EffectJournalState("e2", second_journal),
+        ),
+        persistent_observations=(
+            PersistentObservation("a.txt", ObservedFile(state_map[live_state], EntryIdentity())),
+        ),
+        scratch_observations=(
+            ScratchObservation("e1", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+            ScratchObservation("e2", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+        ),
+    )
+    frontiers = reconstruct_frontiers(snapshot)
+    decision = classify_effect(snapshot, 1, frontiers)
+    assert decision.kind is expected_kind
+    assert decision.refused is (expected_kind is EffectDecisionKind.PRESERVE_EXTERNAL)
+
+
+def test_pending_move_preserves_only_drifted_path_not_admissible_started_path():
+    external = FileState(content_hash="sha256:" + "9" * 64, mode=0o600, byte_len=19)
+    compiled = compile_spec(
+        build_spec(
+            consumer_tag="cnsmr",
+            intent_digest=DIGEST,
+            initial_surface={"a.txt": F, "b.txt": ABSENT},
+            final_surface={"a.txt": ABSENT, "b.txt": G},
+            effects=(
+                ReplaceFile("e1", "a.txt", F, G),
+                MoveNoClobber("e2", "a.txt", "b.txt", G),
+            ),
+        )
+    )
+    project = ProjectRoot()
+    topology = RecoveryTopology(
+        parents=(
+            TopologyParent(PersistentNode("a.txt"), project),
+            TopologyParent(PersistentNode("b.txt"), project),
+            TopologyParent(ScratchNode("e1", ScratchRole.STAGING), project),
+            TopologyParent(ScratchNode("e2", ScratchRole.ANCHOR), project),
+        )
+    )
+    snapshot = build_recovery_snapshot(
+        compiled=compiled,
+        topology=topology,
+        transaction_state=TransactionState.ROLLING_BACK,
+        commit_decision=CommitDecision.UNCOMMITTED,
+        rollback_result=None,
+        halt_diagnostic=None,
+        active=True,
+        journals=(
+            EffectJournalState("e1", JournalState.STARTED),
+            EffectJournalState("e2", JournalState.PENDING),
+        ),
+        persistent_observations=(
+            PersistentObservation("a.txt", ObservedFile(F, EntryIdentity())),
+            PersistentObservation("b.txt", ObservedFile(external, EntryIdentity())),
+        ),
+        scratch_observations=(
+            ScratchObservation("e1", ScratchRole.STAGING, OBSERVED_ABSENT, None),
+            ScratchObservation("e2", ScratchRole.ANCHOR, OBSERVED_ABSENT, None),
+        ),
+    )
+    decision = classify_effect(snapshot, 1, reconstruct_frontiers(snapshot))
+    assert decision.kind is EffectDecisionKind.PRESERVE_EXTERNAL
+    assert decision.refused
+    assert decision.steps == (PreserveExternal(nodes=(PersistentNode("b.txt"),)),)
 
 
 def test_replace_exchange_steps_keep_complete_joint_identity_evidence(replace_case):
