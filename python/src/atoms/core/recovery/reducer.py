@@ -25,7 +25,6 @@ from atoms.core.recovery.model import (
     ObservedAbsent,
     ObservedDirectory,
     ObservedEntry,
-    ObservedFile,
     PersistentObservation,
     RollbackResult,
     ScratchObservation,
@@ -60,6 +59,7 @@ from atoms.core.recovery.snapshot import (
     _validate_observed_entry,
     _validate_topology_node,
     build_recovery_snapshot,
+    needs_file_build_relation,
     required_scratch_role,
 )
 
@@ -918,15 +918,10 @@ def _normalize_file_build_relations(
             journal = journals_by_id[item.effect_id]
         except (AttributeError, KeyError) as exc:
             raise ProtocolError("scratch normalization has incomplete effect coverage") from exc
-        relation_required = _construction_relation_required(
-            effect,
-            journal,
-            persistent_by_path,
-            item,
-        )
+        compare = needs_file_build_relation(effect, journal, persistent_by_path, item.entry)
         normalized.append(
             item
-            if relation_required or item.file_build_relation is None
+            if compare or item.file_build_relation is None
             else ScratchObservation(
                 effect_id=item.effect_id,
                 role=item.role,
@@ -935,25 +930,6 @@ def _normalize_file_build_relations(
             )
         )
     return tuple(normalized)
-
-
-def _construction_relation_required(
-    effect: object,
-    journal: JournalState,
-    persistent_by_path: Mapping[str, ObservedEntry],
-    scratch: ScratchObservation,
-) -> bool:
-    if journal is not JournalState.STARTED or type(scratch.entry) is not ObservedFile:
-        return False
-    if type(effect) is CreateFileNoClobber:
-        return True
-    if type(effect) is ReplaceFile:
-        try:
-            live = persistent_by_path[effect.path]
-        except KeyError as exc:
-            raise ProtocolError("replace relation normalization is missing its live path") from exc
-        return type(live) is ObservedFile and live.state == effect.pre
-    return False
 
 
 def _normalize_joint_observation(

@@ -187,6 +187,7 @@ def _assert_terminal(
     world = _world(project)
     second = _recover(project, metadata)
     assert second == first
+    assert not first["halted"], first
     assert _world(project) == world
     assert first["lease"]["active"] is None
     assert None not in first["durable"]["blobs"].values(), first["durable"]["blobs"]
@@ -549,3 +550,42 @@ def test_interrupted_recovery_at_undo_started_before_pending_converges(
     assert (project / "d").is_dir() is expect_dir_present
 
     _assert_terminal(project, metadata, "mkdir", committed=False)
+
+
+@pytest.mark.parametrize("variant", ["create", "replace"])
+@pytest.mark.parametrize("diverge", [False, True])
+def test_interrupted_partial_staging(ext4_volume, monkeypatch, rehearsals, variant, diverge):
+    """Kill before the first payload write and again just after UNDO_STARTED."""
+    events = rehearsals({
+        "record": True, "variant": variant, "store_cut": "record", "countdown": 10_000,
+    })
+    target, = _effect_event_indexes(events, "write", variant)
+    name = f"partial-{variant}-{diverge}"
+    project, metadata = _roots(ext4_volume, name)
+    _prepare(project, metadata, variant, monkeypatch)
+    before = _world(project)
+    _child(project, metadata, {
+        "variant": variant, "method": "write", "countdown": events[:target + 1].count("write"),
+    }, killed=True)
+    stage, = (project / "d").glob(".#~*.e1.staging")
+    assert stage.read_bytes() == b""
+    # Keep one real empty survivor and model a short first write for replacement.
+    partial = b"af" if variant == "replace" else b""
+    if partial:
+        stage.write_bytes(partial)
+    _child(project, metadata, {"recover": True, "store_cut": "after", "countdown": 2}, killed=True)
+    assert _inspect_copied_store(metadata, ext4_volume / f"{name}-cut") == (
+        "rolling_back", [("e1", "undo_started")]
+    )
+    assert stage.read_bytes() == partial
+    if diverge:
+        stage.write_bytes(b"xx")
+        assert _recover(project, metadata)["halted"]
+        assert _world(project) == {**before, str(stage.relative_to(project)): ("file", b"xx")}
+        return
+
+    _assert_terminal(project, metadata, variant, committed=False, expected=before)
+    with contextlib.closing(sqlite3.connect(metadata / "atoms.db")) as db:
+        assert db.execute("SELECT state, rollback_result FROM transaction_record").fetchall() == [
+            ("rolled_back", "restored")
+        ]

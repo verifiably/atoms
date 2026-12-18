@@ -78,7 +78,7 @@ from atoms.core.recovery.plan import (
     RemoveScratch,
     TransformEffectTuple,
 )
-from atoms.core.recovery.snapshot import PersistentNode, TopologyNode
+from atoms.core.recovery.snapshot import PersistentNode, TopologyNode, needs_file_build_relation
 from atoms.core.scratch import CHAIN_LEAF
 from atoms.core.spec import TransactionSpec
 from atoms.fs.approval import (
@@ -549,17 +549,7 @@ def _observe_snapshot(
             )
         relation: FileBuildRelation | None = None
         effect = effects[row.effect_id]
-        relation_required = (
-            journals[row.effect_id] is JournalState.STARTED
-            and type(entry) is ObservedFile
-            and (
-                type(effect) is CreateFileNoClobber
-                or type(effect) is ReplaceFile
-                and type(live[effect.path]) is ObservedFile
-                and cast(ObservedFile, live[effect.path]).state == effect.pre
-            )
-        )
-        if relation_required:
+        if needs_file_build_relation(effect, journals[row.effect_id], live, entry):
             state = cast(CreateFileNoClobber | ReplaceFile, effect).post
             blob_fd = lease._store.open_blob(state.content_hash)
             backend.register(

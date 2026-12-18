@@ -301,14 +301,12 @@ not listed halts.
 | any | `PENDING` | Scratch absent, target in an admissible frontier state | No action |
 | any | `PENDING` | Scratch absent, target drifted | Preserve the target |
 | any | `UNDONE` | Scratch absent, target in an admissible frontier state | No action |
-| `replace_file` | `STARTED` | Target `pre`; staging absent, partial, or `post` | Remove any staging |
+| `replace_file` | `STARTED`, `UNDO_STARTED` | Target `pre`; staging absent, partial, or `post` | Remove any staging |
 | `replace_file` | `STARTED`, `DONE`, `UNDO_STARTED` | Target `post`, staging `pre` | Exchange back, remove staging |
 | `replace_file` | `STARTED` | Target `post`, staging external | Exchange back so the external bytes return to the target, remove staging, preserve |
-| `replace_file` | `UNDO_STARTED` | Target `pre`; staging `post` or absent | Remove any staging |
-| `create_file_no_clobber` | `STARTED` | Target absent; staging absent, partial, or `post` | Remove any staging |
+| `create_file_no_clobber` | `STARTED`, `UNDO_STARTED` | Target absent; staging absent, partial, or `post` | Remove any staging |
 | `create_file_no_clobber` | `STARTED`, `DONE`, `UNDO_STARTED` | Target `post`, staging absent | Move the target to staging, remove it |
 | `create_file_no_clobber` | `STARTED` | Target `post` with staging present, or target external; staging absent, partial, or `post` | Remove any staging, preserve the target |
-| `create_file_no_clobber` | `UNDO_STARTED` | Target absent; staging `post` or absent | Remove any staging |
 | `delete_path` | `STARTED`, `DONE`, `UNDO_STARTED` | Target absent, tombstone `pre` | Move the tombstone back |
 | `delete_path` | `STARTED`, `UNDO_STARTED` | Target `pre`, tombstone absent | No filesystem change |
 | `move_no_clobber` | `STARTED`, `DONE`, `UNDO_STARTED` | Source absent; destination and anchor one inode holding `source_pre` | Move the destination back, remove the anchor |
@@ -321,7 +319,10 @@ not listed halts.
 | `create_directory` | `STARTED`, `UNDO_STARTED` | Target `post`, work directory the same inode | Remove both |
 | `create_directory` | `STARTED`, `UNDO_STARTED` | Target `post` or external, work directory attributable but another inode | Remove the work directory, preserve the target |
 
-A partial staging file is a strict prefix of the postimage blob. A work directory is attributable when it holds the effect's postimage, or is an empty
+A partial staging file is a strict byte prefix of the postimage blob, including an empty file for a nonempty blob. Recovery compares the bytes again
+after an interruption between recording `UNDO_STARTED` and removing staging. A prefix may itself match the replacement preimage.
+
+A work directory is attributable when it holds the effect's postimage, or is an empty
 directory with no permissions beyond `0o700`. A directory that recovery would remove but that is not empty halts with `directory_not_empty`. When a
 replacement has equal `pre` and `post`, the target must equal that state and rollback only removes staging. For `PENDING` and `UNDONE`, a target's
 admissible frontier states are the postimage of the latest prior `DONE` effect on that path, either preimage or postimage of a latest prior `STARTED` or

@@ -317,3 +317,26 @@ def test_same_path_replacements_without_drift_settle_restored_at_every_cut(
         assert record.state is TransactionState.ROLLED_BACK
         assert record.rollback_result is RollbackResult.RESTORED
         assert (root / "d/a").read_bytes() == BEFORE
+
+
+@pytest.mark.parametrize("length", range(1, len(AFTER)))
+def test_resume_partial_create_on_fresh_lease(coordinator_on, leased, length):
+    ingredients = coordinator_on()
+    with leased(ingredients) as lease:
+        txid = _prepare_registered(lease)
+        stage = Path(ingredients[1]) / "d" / scratch_leaf(txid, "e1", "staging")
+        stage.write_bytes(AFTER[:length])
+        with lease._store.transaction() as txn:
+            txn.set_transaction_state(txid, TransactionState.APPLYING)
+            txn.set_journal_state(txid, "e1", JournalState.STARTED)
+            txn.set_transaction_state(txid, TransactionState.ROLLING_BACK)
+            txn.set_journal_state(txid, "e1", JournalState.UNDO_STARTED)
+
+    with leased(ingredients) as lease:
+        assert lease._store.read_active() is None
+        record = lease._store.read_record(txid)
+        assert record is not None
+        assert record.state is TransactionState.ROLLED_BACK
+        assert record.rollback_result is RollbackResult.RESTORED
+        assert record.settlement_digest is not None
+        assert not any(stage.parent.iterdir())

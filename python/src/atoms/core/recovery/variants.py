@@ -170,13 +170,14 @@ def _classify_entry(
         raise ProtocolError("file build relation has the wrong exact runtime type")
     if type(entry) is ObservedAbsent:
         return EntryClass.ABSENT
+    # A partially written replacement can itself match the old file.
+    if build_relation is FileBuildRelation.STRICT_PREFIX:
+        return EntryClass.PREFIX
     state = _entry_state(entry)
     if state == pre:
         return EntryClass.PRE
     if state == post:
         return EntryClass.POST
-    if build_relation is FileBuildRelation.STRICT_PREFIX:
-        return EntryClass.PREFIX
     return EntryClass.EXTERNAL
 
 
@@ -409,7 +410,7 @@ def _classify_noop_replace(
                 steps=(remove,),
             )
     elif journal is JournalState.UNDO_STARTED:
-        if staging_same:
+        if staging_prefix or staging_same:
             remove = _remove_scratch(effect, observed)
             return _decision(
                 EffectDecisionKind.REMOVE_SCRATCH,
@@ -514,7 +515,7 @@ def _classify_replace(
             return _replace_exchange(replace, observed, refused=False)
         if (
             live_class is EntryClass.PRE
-            and staging_class is EntryClass.POST
+            and staging_class in {EntryClass.PREFIX, EntryClass.POST}
         ):
             remove = _remove_scratch(replace, observed)
             return _decision(
@@ -654,7 +655,7 @@ def _classify_create_file(
             return _remove_live_creation(create, observed)
         if (
             live_class is EntryClass.ABSENT
-            and staging_class is EntryClass.POST
+            and staging_class in {EntryClass.PREFIX, EntryClass.POST}
         ):
             remove = _remove_scratch(create, observed)
             return _decision(

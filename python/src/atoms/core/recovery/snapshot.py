@@ -391,13 +391,13 @@ def _validate_observations(
     effects_by_id = {effect.effect_id: effect for effect in compiled.spec.effects}
     for observation in scratch_observations:
         effect = effects_by_id[observation.effect_id]
-        relation_required = _construction_relation_required(
-            effect,
-            journals_by_id[observation.effect_id],
-            persistent_by_path,
-            observation,
-        )
-        if relation_required != (observation.file_build_relation is not None):
+        journal = journals_by_id[observation.effect_id]
+        # A changed tuple seen during authorization may lack a fresh comparison.
+        # Without it an incomplete staging file cannot authorize cleanup.
+        if journal is JournalState.UNDO_STARTED and observation.file_build_relation is None:
+            continue
+        compare = needs_file_build_relation(effect, journal, persistent_by_path, observation.entry)
+        if compare != (observation.file_build_relation is not None):
             _fail("file_build_relation is present in the wrong construction state")
 
 
@@ -429,19 +429,29 @@ def _validate_observed_entry(entry: object, label: str) -> None:
     _fail(f"{label} entry has the wrong exact runtime type")
 
 
-def _construction_relation_required(
+def needs_file_build_relation(
     effect: object,
     journal: JournalState,
     persistent_by_path: Mapping[str, ObservedEntry],
-    scratch: ScratchObservation,
+    staging: ObservedEntry,
 ) -> bool:
-    if journal is not JournalState.STARTED or type(scratch.entry) is not ObservedFile:
+    """At undo, only a short file beside the unchanged target needs a byte comparison."""
+    if type(staging) is not ObservedFile or journal not in {JournalState.STARTED, JournalState.UNDO_STARTED}:
         return False
     if type(effect) is CreateFileNoClobber:
-        return True
+        if journal is JournalState.STARTED:
+            return True
+        return (
+            type(persistent_by_path[effect.path]) is ObservedAbsent
+            and staging.state.byte_len < effect.post.byte_len
+        )
     if type(effect) is ReplaceFile:
         live = persistent_by_path[effect.path]
-        return type(live) is ObservedFile and live.state == effect.pre
+        return (
+            type(live) is ObservedFile
+            and live.state == effect.pre
+            and (journal is JournalState.STARTED or staging.state.byte_len < effect.post.byte_len)
+        )
     return False
 
 
