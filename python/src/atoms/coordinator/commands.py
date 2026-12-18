@@ -1506,6 +1506,4 @@ def migrate_root_to_lifecycle_v3(
     lock = acquire_existing_project_lock(backend, metadata_root)
     assert lock is not None
     with lock:
-        _lifecycle._migrate_v2_store(
-            lock.metadata_root_path, machine_id, root_canonical
-        )
+        _lifecycle._migrate_v2_store(lock, machine_id, root_canonical)

@@ -106,8 +106,9 @@ Lifecycle commands:
   a claim and a completed fork both have no pending operation, so resuming either raises `RootOperationMismatch`. So does a claim that
   disagrees with the row, or a pending operation that is not a fork. A mismatched or version 2 destination refuses.
 - **`migrate_root_to_lifecycle_v3`** — upgrades a `user_version = 2` store to `SCHEMA_VERSION = 3` (`origin = "migration-v2"`, `state =
-  "writable"`) after verifying a well-formed registered `.#~chain/` with no pending staged registration. It does
-  not check for an active transaction. The next recovering lease resolves one.
+  "writable"`) after verifying a well-formed registered `.#~chain/` with no pending staged registration. It validates the source before writing. An active
+  `ROLLING_BACK` with `UNDO_STARTED` or `UNDONE` refuses pending operator inspection because a prior
+  recovery may already have discarded preservation evidence. The next recovering lease resolves any other valid active transaction.
 
 A fork may bind its source snapshot to a required set of states under a
 project-relative prefix. `required_prefix` uses the same canonical relative

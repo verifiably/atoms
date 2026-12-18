@@ -56,6 +56,7 @@ from atoms.store.errors import MetadataStoreInvalid
 from atoms.store.records import (
     RootLifecycleRow,
     RootOperationRow,
+    load_record,
     load_root_lifecycle,
     load_root_operation,
     require_root_row_pair,
@@ -65,6 +66,7 @@ from atoms.store.schema import (
     EXPECTED_CATALOG,
     SCHEMA_VERSION,
     V2_EXPECTED_CATALOG,
+    V3_EXPECTED_CATALOG,
 )
 
 CLAIM_MODE = 0o600
@@ -1292,8 +1294,52 @@ def _execute_migration_statement(
     connection.execute(statement)
 
 
+_OLD_JOURNAL_VALUES = frozenset({"pending", "started", "done", "undo_started", "undone"})
+
+
+def _validate_migration_source(connection: sqlite3.Connection, version: int) -> None:
+    """Check all historical evidence before deciding whether an operator can proceed."""
+    expected = {2: V2_EXPECTED_CATALOG, 3: V3_EXPECTED_CATALOG}[version]
+    try:
+        if (
+            connection.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
+            or connection.execute("PRAGMA user_version").fetchone()[0] != version
+            or _read_catalog(connection) != expected
+        ):
+            raise MetadataStoreInvalid(f"expected an exact version {version} store")
+        if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise MetadataStoreInvalid("migration source failed integrity check")
+        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise MetadataStoreInvalid("migration source has broken references")
+        if version == 3:
+            require_root_row_pair(load_root_lifecycle(connection), load_root_operation(connection))
+        active = connection.execute("SELECT txid FROM active").fetchone()
+        ambiguous = False
+        for (txid,) in connection.execute("SELECT txid FROM transaction_record"):
+            record = load_record(connection, txid)
+            if record is None:
+                raise MetadataStoreInvalid("migration source lost a transaction")
+            # The SQL CHECK cannot constrain the projected journal inside diagnostic JSON.
+            diagnostic = record.halt_diagnostic
+            journals = record.journals
+            if diagnostic is not None:
+                journals += diagnostic.journals + diagnostic.projected_journals
+            if any(row.state.value not in _OLD_JOURNAL_VALUES for row in journals):
+                raise MetadataStoreInvalid("invalid historical journal label")
+            if active == (txid,) and record.state.value == "rolling_back":
+                ambiguous = any(
+                    row.state.value in {"undo_started", "undone"} for row in record.journals
+                )
+    except (sqlite3.Error, ValueError) as caught:
+        raise MetadataStoreInvalid(f"cannot validate migration source: {caught}") from caught
+    if ambiguous:
+        raise PreconditionRefused(
+            "interrupted rollback requires operator inspection before migration"
+        )
+
+
 def _migrate_v2_store(
-    metadata_root_path: str, machine_id: str, root_path: str
+    lock: HeldProjectLock, machine_id: str, root_path: str
 ) -> None:
     """The one explicit v2-to-v3 transition, atomic under BEGIN IMMEDIATE.
 
@@ -1302,10 +1348,18 @@ def _migrate_v2_store(
     """
     from atoms.store.schema import ROOT_LIFECYCLE_V3_STATEMENTS
 
-    connection = _open_writable_store(metadata_root_path)
+    if _database_stat(lock.metadata_root_fd) is None:
+        raise PreconditionRefused("no metadata store to migrate")
+    reader = _open_read_only(lock.metadata_root_fd, lock.metadata_root_path)
+    try:
+        _validate_migration_source(reader, 2)
+    finally:
+        reader.close()
+    connection = _open_writable_store(lock.metadata_root_path)
     try:
         connection.execute("BEGIN IMMEDIATE")
         try:
+            _validate_migration_source(connection, 2)
             for statement in ROOT_LIFECYCLE_V3_STATEMENTS:
                 _execute_migration_statement(connection, statement)
             connection.execute(

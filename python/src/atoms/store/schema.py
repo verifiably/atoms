@@ -43,7 +43,7 @@ def check_list(members: type[_EnumT]) -> str:
     return ", ".join(f"'{member.value}'" for member in sorted(members, key=lambda m: m.value))
 
 
-V2_SCHEMA_STATEMENTS: tuple[str, ...] = (
+_RECORD_TABLE = (
     f"""CREATE TABLE transaction_record (
     txid                TEXT PRIMARY KEY,
     spec_json           TEXT NOT NULL,
@@ -56,6 +56,9 @@ V2_SCHEMA_STATEMENTS: tuple[str, ...] = (
     approval_evidence   TEXT NOT NULL,
     assembly_halt       TEXT
 ) STRICT;""",
+)
+
+_EFFECT_TABLE = (
     f"""CREATE TABLE effect (
     txid          TEXT NOT NULL REFERENCES transaction_record(txid),
     effect_id     TEXT NOT NULL,
@@ -63,6 +66,9 @@ V2_SCHEMA_STATEMENTS: tuple[str, ...] = (
     journal_state TEXT NOT NULL CHECK (journal_state IN ({check_list(JournalState)})),
     PRIMARY KEY (txid, effect_id)
 ) STRICT;""",
+)
+
+_OTHER_TABLES_AND_GATES = (
     """CREATE TABLE blob (
     digest   TEXT PRIMARY KEY,
     byte_len INTEGER NOT NULL CHECK (byte_len >= 0)
@@ -410,8 +416,22 @@ END;""",
 names and error strings. Version 3 is exactly the frozen v2 statements plus
 these, in this order."""
 
+V2_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    *_RECORD_TABLE,
+    f"""CREATE TABLE effect (
+    txid          TEXT NOT NULL REFERENCES transaction_record(txid),
+    effect_id     TEXT NOT NULL,
+    variant       TEXT NOT NULL CHECK (variant IN ({check_list(EffectVariant)})),
+    journal_state TEXT NOT NULL CHECK (journal_state IN ('done', 'pending', 'started', 'undo_started', 'undone')),
+    PRIMARY KEY (txid, effect_id)
+) STRICT;""",
+    *_OTHER_TABLES_AND_GATES,
+)
+V3_SCHEMA_STATEMENTS = (*V2_SCHEMA_STATEMENTS, *ROOT_LIFECYCLE_V3_STATEMENTS)
 SCHEMA_STATEMENTS: tuple[str, ...] = (
-    *V2_SCHEMA_STATEMENTS,
+    *_RECORD_TABLE,
+    *_EFFECT_TABLE,
+    *_OTHER_TABLES_AND_GATES,
     *ROOT_LIFECYCLE_V3_STATEMENTS,
 )
 
@@ -451,11 +471,17 @@ V2_EXPECTED_CATALOG: frozenset[tuple[str, str, str, str | None]] = frozenset(
 exact catalog before its writable open, and the read-only classifier reads an
 exact match as read-only unserviceable."""
 
-EXPECTED_CATALOG: frozenset[tuple[str, str, str, str | None]] = frozenset(
-    [_catalog_row(statement) for statement in SCHEMA_STATEMENTS]
-    + list(_V2_AUTOINDEXES)
-    + [("index", "sqlite_autoindex_root_operation_1", "root_operation", None)]
-)
+
+def _lifecycle_catalog(statements: tuple[str, ...]) -> frozenset[tuple[str, str, str, str | None]]:
+    return frozenset(
+        [_catalog_row(statement) for statement in statements]
+        + list(_V2_AUTOINDEXES)
+        + [("index", "sqlite_autoindex_root_operation_1", "root_operation", None)]
+    )
+
+
+V3_EXPECTED_CATALOG = _lifecycle_catalog(V3_SCHEMA_STATEMENTS)
+EXPECTED_CATALOG = _lifecycle_catalog(SCHEMA_STATEMENTS)
 
 EFFECT_VARIANTS: Mapping[type[Effect], EffectVariant] = {
     ReplaceFile: EffectVariant.REPLACE_FILE,

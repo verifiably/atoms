@@ -320,12 +320,12 @@ def test_operation_row_without_lifecycle_row_is_invalid(
 ) -> None:
     """The atomic pair, broken by hand: a raw write, never a cooperative state."""
     from atoms.store.errors import MetadataStoreInvalid
-    from tests.fixtures.coordinator.lifecycle_support import fabricate_v3_store
+    from tests.fixtures.coordinator.lifecycle_support import fabricate_current_store
 
     ingredients = coordinator_on()
     _enable_commands(ingredients, monkeypatch)
     _backend, _project_root, metadata_root, _storage = ingredients
-    database = fabricate_v3_store(metadata_root)
+    database = fabricate_current_store(metadata_root)
     with sqlite3.connect(database) as connection:
         connection.execute(
             "INSERT INTO root_operation (singleton, operation_id, kind, phase,"
@@ -570,3 +570,89 @@ def test_migration_is_atomic_at_every_catalog_cut(
             is LifecycleState.WRITABLE
         )
 
+
+def _insert_rollback(connection, journal, *, active=True):
+    from atoms.core.canonical import canonical_json
+    from tests.fixtures.store.store_support import APPROVAL_EVIDENCE, one_effect_spec
+
+    connection.execute(
+        "INSERT INTO transaction_record "
+        "(txid, spec_json, state, committed, registration_digest, approval_evidence) "
+        "VALUES ('t', ?, 'rolling_back', 'uncommitted', ?, ?)",
+        (canonical_json(one_effect_spec()), "c" * 64, APPROVAL_EVIDENCE),
+    )
+    connection.execute("INSERT INTO effect VALUES ('t', 'e1', 'create_directory', ?)", (journal,))
+    if active:
+        connection.execute("INSERT INTO active VALUES (0, 't')")
+
+
+@pytest.mark.parametrize("journal", ["undo_started", "undone"])
+def test_v2_migration_preserves_ambiguous_evidence(coordinator_on, monkeypatch, journal):
+    ingredients = coordinator_on()
+    _fabricated_v2_vintage(ingredients, monkeypatch)
+    metadata = ingredients[2]
+    with sqlite3.connect(Path(metadata, "atoms.db")) as db:
+        _insert_rollback(db, journal)
+    db.close()
+    before = _metadata_entries(metadata)
+    with pytest.raises(PreconditionRefused, match="inspection"):
+        _migrate(*ingredients)
+    assert _metadata_entries(metadata) == before
+
+
+@pytest.mark.parametrize("damage", ["missing-effect", "orphan", "catalog", "evidence"])
+def test_v2_migration_rejects_damage_before_ambiguity(coordinator_on, monkeypatch, damage):
+    from atoms.store.errors import MetadataStoreInvalid
+
+    ingredients = coordinator_on()
+    _fabricated_v2_vintage(ingredients, monkeypatch)
+    metadata = ingredients[2]
+    with sqlite3.connect(Path(metadata, "atoms.db")) as db:
+        _insert_rollback(db, "undone")
+        if damage == "missing-effect":
+            db.execute("DELETE FROM effect")
+        elif damage == "orphan":
+            db.execute("INSERT INTO effect VALUES ('missing','e2','create_directory','pending')")
+        elif damage == "catalog":
+            db.execute("CREATE TABLE extra(x)")
+        else:
+            db.execute("DROP TRIGGER trg_evidence_write_once")
+            db.execute("UPDATE transaction_record SET approval_evidence = '{}'")
+            from atoms.store.schema import V2_SCHEMA_STATEMENTS
+
+            db.execute(next(
+                sql for sql in V2_SCHEMA_STATEMENTS
+                if sql.startswith("CREATE TRIGGER trg_evidence_write_once")
+            ))
+    db.close()
+    before = _metadata_entries(metadata)
+    with pytest.raises(MetadataStoreInvalid):
+        _migrate(*ingredients)
+    assert _metadata_entries(metadata) == before
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_migration_admission_distinguishes_history_from_active(version):
+    from contextlib import closing
+
+    from atoms.coordinator import lifecycle
+    from atoms.store import schema
+
+    statements = schema.V2_SCHEMA_STATEMENTS if version == 2 else schema.V3_SCHEMA_STATEMENTS
+    with closing(sqlite3.connect(":memory:")) as db:
+        for statement in statements:
+            db.execute(statement)
+        db.execute(f"PRAGMA application_id = {schema.APPLICATION_ID}")
+        db.execute(f"PRAGMA user_version = {version}")
+        if version == 3:
+            db.execute(
+                "INSERT INTO root_lifecycle VALUES (0, 'writable', ?, '/project', 'migration-v2')",
+                ("a" * 32,),
+            )
+        _insert_rollback(db, "undone", active=False)
+        lifecycle._validate_migration_source(db, version)
+        db.execute("INSERT INTO active VALUES (0, 't')")
+        with pytest.raises(PreconditionRefused, match="inspection"):
+            lifecycle._validate_migration_source(db, version)
+        db.execute("UPDATE effect SET journal_state='pending'")
+        lifecycle._validate_migration_source(db, version)
