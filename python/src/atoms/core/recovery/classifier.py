@@ -51,6 +51,7 @@ from atoms.core.recovery.reducer import (
     _validate_joint_coverage,
 )
 from atoms.core.recovery.snapshot import (
+    PersistentNode,
     RecoverySnapshot,
     _validate_topology_node,
 )
@@ -231,6 +232,7 @@ def _rollback_plan(source: RecoverySnapshot) -> RecoveryPlan:
     cursor = source
     steps: list[RecoveryStep] = []
     refused = False
+    protected: set[str] = set()
 
     if cursor.transaction_state is not TransactionState.ROLLING_BACK:
         transition = TransitionTransactionState(
@@ -256,7 +258,18 @@ def _rollback_plan(source: RecoverySnapshot) -> RecoveryPlan:
                 decision.observed,
                 projected=cursor,
             )
+        if _changes_protected_entry(decision, protected):
+            return _halt_plan(
+                source, HaltReason.EFFECT_TUPLE_UNATTRIBUTABLE,
+                cursor.journals[index].effect_id, decision.expected, decision.observed,
+                projected=cursor,
+            )
         refused = refused or decision.refused
+        if decision.refused and cursor.journals[index].state is not JournalState.PENDING:
+            protected.update(
+                node.path for step in decision.steps if type(step) is PreserveExternal
+                for node in step.nodes if type(node) is PersistentNode
+            )
         local_steps = _reverse_effect_steps(cursor, index, decision)
         steps.extend(local_steps)
         cursor = _apply_steps(cursor, local_steps)
@@ -291,6 +304,17 @@ def _rollback_plan(source: RecoverySnapshot) -> RecoveryPlan:
         ),
         steps=tuple(steps),
     )
+
+
+def _changes_protected_entry(decision: EffectDecision, protected: set[str]) -> bool:
+    for step in decision.steps:
+        if type(step) is TransformEffectTuple:
+            after = {item.path: item.entry for item in step.result_after.persistent}
+            for item in step.expected_before.persistent:
+                # Entry equality includes the identity, even for equal postimages.
+                if item.path in protected and item.entry != after[item.path]:
+                    return True
+    return False
 
 
 def _validate_effect_decision(decision: EffectDecision) -> None:
@@ -388,40 +412,25 @@ def _reverse_effect_steps(
     if type(journal) is not JournalState:
         raise ProtocolError("effect journal state has the wrong exact runtime type")
 
+    if journal in {JournalState.PENDING, JournalState.UNDONE, JournalState.PRESERVED}:
+        bound, _ = _bind_effect_steps(cursor, decision.steps)
+        return bound
+
     steps: list[RecoveryStep] = []
     current = cursor
-    if journal in {JournalState.STARTED, JournalState.DONE}:
-        transition = TransitionEffectState(
-            effect_id=effect.effect_id,
-            from_state=journal,
-            to_state=JournalState.UNDO_STARTED,
-        )
+    entering = JournalState.PRESERVING if decision.refused else JournalState.UNDO_STARTED
+    completed = JournalState.PRESERVED if decision.refused else JournalState.UNDONE
+    if journal is not entering:
+        transition = TransitionEffectState(effect.effect_id, journal, entering)
         steps.append(transition)
         current = _apply_steps(current, (transition,))
 
     bound_steps, current = _bind_effect_steps(current, decision.steps)
     steps.extend(bound_steps)
-
-    if journal in {
-        JournalState.STARTED,
-        JournalState.DONE,
-        JournalState.UNDO_STARTED,
-    }:
-        transition = TransitionEffectState(
-            effect_id=effect.effect_id,
-            from_state=JournalState.UNDO_STARTED,
-            to_state=JournalState.UNDONE,
-        )
-        steps.append(transition)
-        current = _apply_steps(current, (transition,))
-    elif journal not in {JournalState.PENDING, JournalState.UNDONE}:
-        raise ProtocolError("effect journal state is outside the closed set")
-
-    if current.journals[effect_index].state is not (
-        journal
-        if journal in {JournalState.PENDING, JournalState.UNDONE}
-        else JournalState.UNDONE
-    ):
+    transition = TransitionEffectState(effect.effect_id, entering, completed)
+    steps.append(transition)
+    current = _apply_steps(current, (transition,))
+    if current.journals[effect_index].state is not completed:
         raise ProtocolError("effect reversal projection did not settle")
     return tuple(steps)
 

@@ -437,3 +437,61 @@ def test_malformed_transaction_state_raises_protocol_error():
     object.__setattr__(snapshot, "transaction_state", "applying")
     with pytest.raises(ProtocolError, match="transaction_state"):
         classify_transaction_authority(snapshot)
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("journal", [JournalState.PRESERVED, JournalState.PRESERVING])
+def test_preservation_authority_precedes_observation_and_detach(active, journal):
+    from atoms.core.recovery import HaltPlan, ObservedContended, RollbackResult, classify_recovery
+    from tests.recovery_support import make_delete_case, make_noop_replace_case
+
+    for factory in (lambda: make_delete_case("pre", "absent", journal),
+                    lambda: make_noop_replace_case("absent", journal)):
+        source, _ = factory()
+        assert classify_transaction_authority(source).halt_reason is HaltReason.JOURNAL_TOPOLOGY_INVALID
+        terminal = build_recovery_snapshot(
+            compiled=source.compiled, topology=source.topology,
+            transaction_state=TransactionState.ROLLED_BACK,
+            commit_decision=CommitDecision.UNCOMMITTED,
+            rollback_result=RollbackResult.EXTERNAL_DRIFT_PRESERVED,
+            halt_diagnostic=None, active=active, journals=source.journals,
+            persistent_observations=(PersistentObservation("a.txt", ObservedContended()),),
+            scratch_observations=source.scratch_observations,
+        )
+        assert classify_transaction_authority(terminal).halt_reason is HaltReason.JOURNAL_TOPOLOGY_INVALID
+    snapshot = create_snapshot(
+        state=TransactionState.ROLLED_BACK, active=active, journal=journal,
+        live=ObservedContended(), staging=OBSERVED_ABSENT,
+    )
+    plan = classify_recovery(snapshot)
+    assert type(plan) is HaltPlan
+    assert plan.diagnostic.reason is HaltReason.JOURNAL_TOPOLOGY_INVALID
+    good = create_snapshot(
+        state=TransactionState.ROLLED_BACK, active=active, journal=JournalState.PRESERVED,
+        live=ObservedContended(), staging=OBSERVED_ABSENT,
+        rollback_result=RollbackResult.EXTERNAL_DRIFT_PRESERVED,
+    )
+    assert classify_transaction_authority(good).kind is (
+        AuthorityKind.DETACH if active else AuthorityKind.NO_RECOVERY
+    )
+
+
+@pytest.mark.parametrize("labels,valid", [
+    ("done preserving preserved", True), ("preserving undone pending", True),
+    ("undo_started preserved undone", True), ("preserved undone pending", True),
+    ("preserving undo_started preserved", False), ("pending preserved pending", False),
+    ("preserved preserving pending", False), ("preserving preserving pending", False),
+    ("started preserved pending", False),
+])
+def test_preservation_reverse_language(labels, valid):
+    from tests.recovery_support import make_three_effect_snapshot
+
+    first, second, third = labels.split()
+    states = (JournalState(first), JournalState(second), JournalState(third))
+    snapshot = make_three_effect_snapshot(TransactionState.ROLLING_BACK, states)
+    decision = classify_transaction_authority(snapshot)
+    assert decision.kind is (AuthorityKind.CLASSIFY if valid else AuthorityKind.HALT)
+    if valid and JournalState.PRESERVING in states:
+        frontier, = reconstruct_frontiers(snapshot)
+        assert frontier.journal_state is JournalState.PRESERVING
+        assert len(frontier.admissible_states) == 2

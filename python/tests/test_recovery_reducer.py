@@ -812,3 +812,54 @@ def test_effect_transition_refuses_an_illegal_recovery_edge():
 def test_detach_refuses_a_nonterminal_transaction():
     with pytest.raises(ProtocolError, match="terminal"):
         _apply_steps(create_snapshot(), (DetachActive(),))
+
+
+def test_preservation_edge_matrix():
+    from itertools import product
+
+    from atoms.core.recovery import RollbackResult
+    from atoms.core.recovery.reducer import _transition_effect
+    from tests import recovery_support as support
+
+    j = JournalState
+    ordinary = {(j.STARTED, j.UNDO_STARTED), (j.DONE, j.UNDO_STARTED), (j.UNDO_STARTED, j.UNDONE)}
+    eligible = {(j.STARTED, j.PRESERVING), (j.PRESERVING, j.PRESERVED)}
+    extended = eligible | {(j.UNDO_STARTED, j.PRESERVING)}
+    cases = [
+        (support.make_replace_case("pre", "absent", j.STARTED), eligible),
+        (support.make_create_file_case("post", "absent", j.STARTED), eligible),
+        (support.make_move_case("pre", "external", "absent", None), extended),
+        (support.make_directory_case("post", "absent", None, False), extended),
+        (support.make_delete_case("pre", "absent", j.STARTED), set()),
+        (support.make_noop_replace_case("absent", j.STARTED), set()),
+    ]
+    for (base, _), edges in cases:
+        for state, decision, start in product(TransactionState, CommitDecision, j):
+            rows = (EffectJournalState("e1", start),)
+            halted = HaltDiagnostic(
+                pre_halt_state=TransactionState.ROLLING_BACK, commit_decision=decision,
+                journals=rows, projected_transaction_state=TransactionState.ROLLING_BACK,
+                projected_journals=rows, effect_id=None, paths=(), expected=(), observed=(),
+                identity_relations=(), reason=HaltReason.EFFECT_TUPLE_UNATTRIBUTABLE,
+                operator_action=OperatorAction.INSPECT_PRESERVED_EVIDENCE,
+            )
+            source = build_recovery_snapshot(
+                compiled=base.compiled, topology=base.topology, transaction_state=state,
+                commit_decision=decision, active=True,
+                rollback_result=RollbackResult.RESTORED if state is TransactionState.ROLLED_BACK else None,
+                halt_diagnostic=halted if state is TransactionState.HALTED else None,
+                journals=rows, persistent_observations=base.persistent_observations,
+                scratch_observations=base.scratch_observations,
+            )
+            for end in j:
+                step = TransitionEffectState("e1", start, end)
+                valid = (start, end) in ordinary and state is not TransactionState.HALTED
+                valid |= (
+                    state is TransactionState.ROLLING_BACK
+                    and decision is CommitDecision.UNCOMMITTED and (start, end) in edges
+                )
+                if valid:
+                    assert _transition_effect(source, step).journals[0].state is end
+                else:
+                    with pytest.raises(ProtocolError):
+                        _transition_effect(source, step)

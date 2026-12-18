@@ -435,8 +435,12 @@ def needs_file_build_relation(
     persistent_by_path: Mapping[str, ObservedEntry],
     staging: ObservedEntry,
 ) -> bool:
-    """At undo, only a short file beside the unchanged target needs a byte comparison."""
-    if type(staging) is not ObservedFile or journal not in {JournalState.STARTED, JournalState.UNDO_STARTED}:
+    """Compare staged creates during preservation and short files during ordinary undo."""
+    if type(staging) is not ObservedFile:
+        return False
+    if journal is JournalState.PRESERVING:
+        return type(effect) is CreateFileNoClobber
+    if journal not in {JournalState.STARTED, JournalState.UNDO_STARTED}:
         return False
     if type(effect) is CreateFileNoClobber:
         if journal is JournalState.STARTED:

@@ -513,3 +513,14 @@ def _halt_diagnostic(*, commit_decision=CommitDecision.UNCOMMITTED, expected=())
         reason=HaltReason.PLAN_PRECONDITION_CHANGED,
         operator_action=OperatorAction.INSPECT_PRESERVED_EVIDENCE,
     )
+
+
+@pytest.mark.parametrize("relation", list(FileBuildRelation))
+def test_preservation_construction_relation_only_before_completion(relation):
+    for journal in (JournalState.PRESERVING, JournalState.PRESERVED):
+        required = journal is JournalState.PRESERVING
+        create_snapshot(state=TransactionState.ROLLING_BACK, journal=journal,
+                        relation=relation if required else None)
+        with pytest.raises(ProtocolError, match="file_build_relation"):
+            create_snapshot(state=TransactionState.ROLLING_BACK, journal=journal,
+                            relation=None if required else relation)

@@ -397,3 +397,38 @@ def test_each_writable_step_commits_before_the_next_begins(leased, monkeypatch):
         assert record is not None
         assert record.state is TransactionState.ROLLING_BACK
         assert record.rollback_result is None
+
+
+def test_metadata_only_preservation_commits_each_transition(leased, monkeypatch):
+    from contextlib import contextmanager
+
+    from atoms.coordinator.transitions import persist_plan_prefix
+    from tests.fixtures.coordinator.coordinator_support import observed_file, prepared_with
+
+    with leased() as lease:
+        approved, plan = prepared_with(
+            lease, state=TransactionState.APPLYING, journal=JournalState.STARTED,
+            live=observed_file(b"external"),
+        )
+        commits = []
+        store = type(lease._store)
+        transaction = store.transaction
+
+        @contextmanager
+        def tracing(self):
+            with transaction(self) as txn:
+                yield txn
+            record = self.read_record(approved.txid)
+            commits.append((record.state, record.journals[0].state, record.rollback_result))
+
+        monkeypatch.setattr(store, "transaction", tracing)
+        with pytest.raises(ProtocolError, match="disagrees"):
+            persist_plan_prefix(lease, approved, plan, 2)
+        assert persist_plan_prefix(lease, approved, plan, 0) == len(plan.steps) - 1
+        assert commits == [
+            (TransactionState.ROLLING_BACK, JournalState.STARTED, None),
+            (TransactionState.ROLLING_BACK, JournalState.PRESERVING, None),
+            (TransactionState.ROLLING_BACK, JournalState.PRESERVED, None),
+            (TransactionState.ROLLED_BACK, JournalState.PRESERVED,
+             RollbackResult.EXTERNAL_DRIFT_PRESERVED),
+        ]

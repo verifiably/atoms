@@ -475,14 +475,18 @@ def test_store_commit_barrier_cuts_converge(
     _assert_terminal(project, metadata, "create", committed=committed)
 
 
-def _inspect_copied_store(metadata: Path, scratch: Path) -> tuple[str | None, list[tuple[str, str]]]:
-    """Read durable transaction and journal rows from a copy so live WAL files stay untouched."""
+def _copy_store(metadata: Path, scratch: Path) -> Path:
     scratch.mkdir()
     for name in ("atoms.db", "atoms.db-wal", "atoms.db-shm"):
         source = metadata / name
         if source.exists():
             shutil.copy2(source, scratch / name)
-    with contextlib.closing(sqlite3.connect(scratch / "atoms.db")) as connection:
+    return scratch / "atoms.db"
+
+
+def _inspect_copied_store(metadata: Path, scratch: Path) -> tuple[str | None, list[tuple[str, str]]]:
+    """Read durable transaction and journal rows from a copy so live WAL files stay untouched."""
+    with contextlib.closing(sqlite3.connect(_copy_store(metadata, scratch))) as connection:
         row = connection.execute(
             "SELECT txid, state FROM transaction_record "
             "WHERE txid = (SELECT txid FROM active)"
@@ -589,3 +593,110 @@ def test_interrupted_partial_staging(ext4_volume, monkeypatch, rehearsals, varia
         assert db.execute("SELECT state, rollback_result FROM transaction_record").fetchall() == [
             ("rolled_back", "restored")
         ]
+
+
+def _preservation_record(metadata: Path, scratch: Path, txid: str | None = None):
+    from atoms.store.records import load_record
+
+    with contextlib.closing(sqlite3.connect(_copy_store(metadata, scratch))) as db:
+        active = db.execute("SELECT txid FROM active").fetchall()
+        if txid is None:
+            ((txid,),) = active
+            assert isinstance(txid, str)
+        else:
+            assert active == []
+        record = load_record(db, txid)
+        assert record is not None
+        return record
+
+
+@pytest.mark.parametrize("side,index,journal,staged", [
+    ("after", 2, "preserving", True),
+    ("before", 3, "preserving", False),
+    ("after", 3, "preserved", False),
+])
+def test_interrupted_preservation_survives_process_death(
+    ext4_volume, monkeypatch, rehearsals, side, index, journal, staged
+):
+    from atoms.chain.model import ChainOutcome, RegisteredEntry, SettledEntry
+    from atoms.coordinator.commands import WellFormedChain, inspect_chain_detached
+    from atoms.core.recovery import EffectJournalState, JournalState, RollbackResult, TransactionState
+    from atoms.core.scratch import scratch_leaf
+    from tests.fixtures.coordinator.coordinator_support import AFTER, POST
+
+    events = rehearsals({
+        "record": True, "variant": "create", "store_cut": "record", "countdown": 10_000,
+    })
+    method = "transfer_noclobber"
+    target, = [n for n in _effect_event_indexes(events, method, "create")
+               if ".staging->f.txt" in events[n]]
+    countdown = sum(event.startswith(method) for event in events[:target + 1])
+    name = f"preservation-{side}-{index}"
+    project, metadata = _roots(ext4_volume, name)
+    _prepare(project, metadata, "create", monkeypatch)
+    _child(project, metadata, {
+        "variant": "create", "method": method, "countdown": countdown,
+    }, killed=True)
+    forward = _preservation_record(metadata, ext4_volume / f"{name}-forward")
+    txid = forward.txid
+    assert forward.state is TransactionState.APPLYING
+    assert forward.journals == (EffectJournalState("e1", JournalState.STARTED),)
+    live = project / "d/f.txt"
+    stage = live.parent / scratch_leaf(txid, "e1", "staging")
+    assert not live.exists()
+    assert stage.read_bytes() == AFTER
+    assert stage.stat().st_mode & 0o7777 == POST.mode
+
+    with live.open("xb") as held:
+        held.write(AFTER)
+        held.flush()
+        os.fchmod(held.fileno(), POST.mode)
+        os.fsync(held.fileno())
+        assert not os.path.samestat(stage.stat(), os.fstat(held.fileno()))
+        _child(project, metadata, {
+            "recover": True, "store_cut": side, "countdown": index,
+        }, killed=True)
+        cut = _preservation_record(metadata, ext4_volume / f"{name}-cut")
+        assert cut.txid == txid and cut.state is TransactionState.ROLLING_BACK
+        assert cut.rollback_result is None
+        assert cut.journals == (EffectJournalState("e1", JournalState(journal)),)
+        assert stage.exists() is staged
+        if staged:
+            assert stage.read_bytes() == AFTER
+        assert os.path.samestat(live.stat(), os.fstat(held.fileno()))
+
+        def recover_once(attempt):
+            report = _recover(project, metadata)
+            assert report["lease"] is not None, report
+            assert report["lease"]["active"] is None
+            # The retained transaction owns its workspace slots. Both must be empty.
+            assert report["lease"]["workspaces"] == [txid]
+            for parent in ("work", "staging"):
+                slot = metadata / parent / txid
+                assert not slot.exists() or not any(slot.iterdir())
+            assert report["lease"]["unindexed_blobs"] == []
+            assert os.path.samestat(live.stat(), os.fstat(held.fileno()))
+            assert live.stat().st_mode & 0o7777 == POST.mode
+            assert _world(project) == {"d": ("directory", None), "d/f.txt": ("file", AFTER)}
+            assert not stage.exists()
+            record = _preservation_record(metadata, ext4_volume / f"{name}-{attempt}", txid)
+            assert record.state is TransactionState.ROLLED_BACK
+            assert record.rollback_result is RollbackResult.EXTERNAL_DRIFT_PRESERVED
+            assert record.journals == (EffectJournalState("e1", JournalState.PRESERVED),)
+            chain = inspect_chain_detached(LinuxBackend(), str(project))
+            assert type(chain) is WellFormedChain
+            assert not chain.pending
+            registrations = [(digest, entry.txid) for digest, entry in chain.entries
+                             if type(entry) is RegisteredEntry]
+            assert registrations == [(record.registration_digest, txid)]
+            assert record.registration_digest is not None
+            settlements = [(digest, entry) for digest, entry in chain.entries
+                           if type(entry) is SettledEntry]
+            assert settlements == [(
+                record.settlement_digest,
+                SettledEntry(txid, record.registration_digest, ChainOutcome.ROLLED_BACK),
+            )]
+            return record, chain.entries
+
+        first = recover_once(1)
+        assert recover_once(2) == first

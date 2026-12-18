@@ -124,3 +124,61 @@ def test_raw_transform_step_is_not_an_authorization_proof(leased) -> None:
                     table,
                     cast(AuthorizedStep, step),
                 )
+
+
+@pytest.mark.parametrize("content,expected", [
+    (AFTER, "exact"), (AFTER[:1], "strict_prefix"), (b"unrelated", "diverged"), (AFTER, None),
+])
+def test_preservation_reobserves_construction_before_removal(leased, monkeypatch, content, expected):
+    from atoms.coordinator.recover import _observe_snapshot, run_plan
+    from atoms.core.recovery import (
+        ActionPlan,
+        FileBuildRelation,
+        HaltPlan,
+        HaltReason,
+        JournalState,
+        TransactionState,
+        classify_recovery,
+    )
+    from tests.fixtures.coordinator.coordinator_support import prepared_with
+
+    with leased() as lease:
+        approved, _ = prepared_with(
+            lease, state=TransactionState.ROLLING_BACK,
+            journal=JournalState.PRESERVED if expected is None else JournalState.PRESERVING,
+        )
+        record = lease._store.read_active()
+        assert record is not None
+        with lease._store.reopen_workspace(approved.txid) as workspace, Observation(
+            lease._binding.backend
+        ) as observation, _build_descriptor_table(lease, approved, workspace, observation) as table:
+            backend = lease._binding.backend
+            backend.set_declared_paths(frozenset(row.path for row in approved.paths))
+            parent = table.fd_for(approved.scratch[0].parent_node)
+            live, stage = approved.paths[0].leaf, approved.scratch[0].leaf
+            write_at(parent, live, AFTER)
+            write_at(parent, stage, content)
+            before = os.stat(live, dir_fd=parent)
+            if expected is None:
+                monkeypatch.setattr(type(lease._store), "open_blob",
+                                    lambda *_: pytest.fail("PRESERVED read the blob"))
+            snapshot = _observe_snapshot(lease, approved, table, observation, record)
+            relation = None if expected is None else FileBuildRelation(expected)
+            assert snapshot.scratch_observations[0].file_build_relation is relation
+            plan = classify_recovery(snapshot)
+            if expected in {None, "diverged"}:
+                assert type(plan) is HaltPlan
+                assert plan.diagnostic.reason is HaltReason.EFFECT_TUPLE_UNATTRIBUTABLE
+            else:
+                assert type(plan) is ActionPlan
+                _, step = mutating_step(plan, RemoveScratch)
+                assert step.expected_before.scratch[0].file_build_relation is relation
+                observed = _observe_joint(lease, approved, table, step.expected_before)
+                assert observed.scratch[0].file_build_relation is relation
+                os.unlink(stage, dir_fd=parent)
+                write_at(parent, stage, b"changed")
+            stage_before = os.stat(stage, dir_fd=parent)
+            result = run_plan(lease, approved, table, plan)
+            assert type(result) is HaltPlan
+            assert os.stat(live, dir_fd=parent) == before
+            assert os.stat(stage, dir_fd=parent) == stage_before

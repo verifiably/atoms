@@ -20,6 +20,7 @@ from atoms.core.fingerprint import (
     SymlinkState,
 )
 from atoms.core.identifiers import is_valid_identifier
+from atoms.core.recovery.journal import preservation_coherent
 from atoms.core.recovery.model import (
     CommitDecision,
     DiagnosticEntry,
@@ -594,6 +595,18 @@ def coherence_findings(connection: Any, txid: str) -> tuple[str, ...]:
     state = TransactionState(state_value)
     if (state is TransactionState.ROLLED_BACK) != (rollback_value is not None):
         findings.append(_finding(RULE_ROLLBACK_RESULT, "rollback_result must be present exactly when state is rolled_back"))
+    if (
+        covered
+        and state in {TransactionState.COMMITTED, TransactionState.ROLLED_BACK}
+        and not preservation_coherent(
+            spec.effects,
+            tuple(j.state for j in journal_vector(spec, stored)),
+            state,
+            CommitDecision(committed_value),
+            None if rollback_value is None else RollbackResult(rollback_value),
+        )
+    ):
+        findings.append(_finding(RULE_ROLLBACK_RESULT, "inconsistent terminal preservation"))
     if (state is TransactionState.HALTED) != (diagnostic_text is not None):
         findings.append(_finding(RULE_HALT_DIAGNOSTIC, "halt_diagnostic must be present exactly when state is halted"))
     if diagnostic_text is not None:

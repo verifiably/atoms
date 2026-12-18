@@ -66,6 +66,7 @@ from atoms.coordinator.recover import (
 from atoms.coordinator.root import (
     _creation_lease,
     _lifecycle_view,
+    _migrate_locked,
     _project_lease,
     _recovery_lease,
     _require_chain_publication,
@@ -103,6 +104,7 @@ from atoms.fs.volume import StorageProfile
 from atoms.store.blobs import BLOBS_PARENT, digest_to_leaf
 from atoms.store.connection import Store
 from atoms.store.errors import MetadataStoreInvalid
+from atoms.store.schema import SCHEMA_VERSION
 
 __all__ = (
     "AbsentChain",
@@ -137,6 +139,7 @@ __all__ = (
     "inspect_chain",
     "inspect_chain_detached",
     "migrate_root_to_lifecycle_v3",
+    "migrate_root_to_store_v4",
     "read_chain",
     "read_lifecycle_state",
     "read_path_state",
@@ -1478,14 +1481,15 @@ def migrate_root_to_lifecycle_v3(
             "the root lifecycle binding is mismatched; migration never "
             "overwrites a mismatch"
         )
-    if view.schema_version == 3:
+    if view.schema_version == SCHEMA_VERSION:
         lifecycle_row = view.lifecycle
         if (
             lifecycle_row is not None
             and lifecycle_row.origin == "migration-v2"
             and view.state is LifecycleState.WRITABLE
         ):
-            return  # the no-write exact retry of the matching migration
+            _migrate_locked(backend, root_canonical, metadata_root, storage, version=SCHEMA_VERSION)
+            return
         raise PreconditionRefused(
             "this store already carries the version-3 lifecycle; migration "
             "accepts only the exact pre-lifecycle version 2"
@@ -1502,10 +1506,14 @@ def migrate_root_to_lifecycle_v3(
         raise PreconditionRefused(
             "migration refuses a chain staging survivor"
         )
-    machine_id = _lifecycle._read_machine_identity()
-    lock = acquire_existing_project_lock(backend, metadata_root)
-    assert lock is not None
-    with lock:
-        _lifecycle._migrate_v2_store(
-            lock.metadata_root_path, machine_id, root_canonical
-        )
+    _migrate_locked(backend, root_canonical, metadata_root, storage, version=2)
+
+
+def migrate_root_to_store_v4(
+    backend: Backend,
+    root: str,
+    metadata_root: str,
+    storage: StorageProfile,
+) -> None:
+    """Upgrade a bound version-3 carrier without altering its lifecycle grant."""
+    _migrate_locked(backend, root, metadata_root, storage, version=3)

@@ -45,10 +45,16 @@ def fabricate_v2_store(metadata_root: str) -> Path:
 
 
 def fabricate_v3_store(metadata_root: str) -> Path:
-    """A bare current-version carrier with no lifecycle or operation row."""
-    from atoms.store.schema import SCHEMA_STATEMENTS
+    from atoms.store.schema import V3_SCHEMA_STATEMENTS
 
-    return _fabricate(metadata_root, SCHEMA_STATEMENTS, 3)
+    return _fabricate(metadata_root, V3_SCHEMA_STATEMENTS, 3)
+
+
+def fabricate_current_store(metadata_root: str) -> Path:
+    """A bare current-version carrier with no lifecycle or operation row."""
+    from atoms.store.schema import SCHEMA_STATEMENTS, SCHEMA_VERSION
+
+    return _fabricate(metadata_root, SCHEMA_STATEMENTS, SCHEMA_VERSION)
 
 
 def claim_operation_id(root: str) -> str:

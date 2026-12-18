@@ -55,13 +55,18 @@ identity. It does not examine `.#~root-claim` or the operation phase, so command
 | `WRITABLE` | The `root_lifecycle` row matches this host and path and stores `writable`. |
 | `READ_ONLY_SERVICEABLE` | The row matches and stores `read-only-serviceable`: a granted replica or a cold-admitted tree. |
 | `READ_ONLY_UNSERVICEABLE` | The row matches and stores `read-only-unserviceable`: a completed replica awaiting its grant, or a `register`, `replicate`, or `fork` whose operation is not `complete`. Every `user_version = 2` store also reads as this state, with no row. |
-| `METADATA_LESS` | No grant exists. The metadata root is absent; or it holds no lock and no database; or its database is absent, an empty pre-stamp file, or a complete version 3 store with no `root_lifecycle` row (an unstamped copy or an interrupted creation). A claim may still exist. |
+| `METADATA_LESS` | No grant exists. The metadata root is absent; or it holds no lock and no database; or its database is absent, an empty pre-stamp file, or a complete version 4 store with no `root_lifecycle` row (an unstamped copy or an interrupted creation). A claim may still exist. |
 | `BINDING_MISMATCHED` | A `root_lifecycle` row exists, but its `(machine_id, root_path)` is not this host and project path, or the project root is absent. |
 
 A missing grant and a mismatched one are different states: `METADATA_LESS` has no row to compare, and `BINDING_MISMATCHED` has a row naming another host
 or path. Neither an incomplete operation nor a surviving claim produces `BINDING_MISMATCHED`. A database without its lock file, an unknown
 `user_version`, a wrong schema, a surviving non-empty rollback journal, or a WAL without its `-shm` file raises `MetadataStoreInvalid` instead of yielding
 a state. An uncertified volume or an unreadable machine ID raises `CapabilityUnavailable`.
+
+Version 3 raises `MetadataStoreInvalid` with `migrate_root_to_store_v4` guidance before ordinary
+store open or lifecycle classification can return. This includes `read_lifecycle_state`,
+`inspect_chain`, `read_path_state` and `migrate_root_to_lifecycle_v3`. Detached inspection reads
+no carrier. Only the explicit store upgrade reads version 3 for migration.
 
 Outcomes by state, where "refuses" means `PreconditionRefused`:
 
@@ -75,6 +80,7 @@ Outcomes by state, where "refuses" means `PreconditionRefused`:
 | `grant_read_serviceability` | Refuses | Rechecks, writes nothing | Grants when the operation is `complete`; refuses version 2 | Admits an existing chain | Refuses |
 | `register_root` | Accepts only an exact retry of its own registration | Refuses | Resumes its own interrupted registration; otherwise refuses | Registers | Refuses |
 | `migrate_root_to_lifecycle_v3` | Returns unchanged if already migrated; otherwise refuses | Refuses | Migrates version 2; otherwise refuses | Refuses | Refuses |
+| `migrate_root_to_store_v4` | Upgrades version 3 or returns unchanged on version 4 | Same | Same, including incomplete operations. Refuses version 2 with lifecycle migration guidance | Refuses, including missing metadata or database | Refuses |
 
 - A **quiescent read** holds the existing metadata lock and runs no recovery. It requires a complete operation, no `.#~chain/.#~stage`, and a registered
   chain. Otherwise `read_chain` and the copies refuse, and `read_path_state` returns `ReadNotAttempted` with the quiescence prerequisite. `read_chain` and
@@ -105,9 +111,21 @@ Lifecycle commands:
   destination holds: the claim alone before the store is stamped, or the operation row at any phase before `complete`. A metadata-less destination without
   a claim and a completed fork both have no pending operation, so resuming either raises `RootOperationMismatch`. So does a claim that
   disagrees with the row, or a pending operation that is not a fork. A mismatched or version 2 destination refuses.
-- **`migrate_root_to_lifecycle_v3`** — upgrades a `user_version = 2` store to `SCHEMA_VERSION = 3` (`origin = "migration-v2"`, `state =
-  "writable"`) after verifying a well-formed registered `.#~chain/` with no pending staged registration. It does
-  not check for an active transaction. The next recovering lease resolves one.
+- **`migrate_root_to_lifecycle_v3`** — upgrades a `user_version = 2` store directly to `SCHEMA_VERSION = 4` (`origin = "migration-v2"`, `state =
+  "writable"`) after verifying a well-formed registered `.#~chain/` with no pending staged registration.
+  A matching writable migration-v2 grant on version 4 permits a read-only retry.
+- **`migrate_root_to_store_v4(backend, root, metadata_root, storage)`** upgrades a version 3 store
+  under its existing metadata lock on the certified volume. It requires a matching host and
+  canonical root binding and preserves the lifecycle and operation rows. It never creates a
+  missing carrier, runs recovery or edits the chain. A valid matching version 4 retry writes nothing.
+
+Before conversion, coordinate all readers, back up the database with its sidecars and rehearse
+on copies. Older engines reject version 4. Both operators check the persisted WAL format even
+on read-only retries. During upgrades they pin the original database file across the handoff
+between the reader and writer. Both commands validate the exact historical catalog,
+records and diagnostic journal domains before changing the store. Corruption raises
+`MetadataStoreInvalid`. An active `ROLLING_BACK` with `UNDO_STARTED` or `UNDONE` refuses pending operator inspection because a prior
+recovery may already have discarded preservation evidence. The next recovering lease resolves any other valid active transaction.
 
 A fork may bind its source snapshot to a required set of states under a
 project-relative prefix. `required_prefix` uses the same canonical relative
@@ -200,7 +218,8 @@ compile_spec(spec)
     `TransactionHalted` if classification returns `HaltPlan`).
 
 The Store can reuse a successful full coherence check for a subsequent write that changes only one
-journal row of the same present, non-halted transaction with no halt diagnostic. After acquiring the
+journal row of the same present, nonterminal, non-halted transaction with no halt diagnostic.
+Journal writes on `COMMITTED` and `ROLLED_BACK` always take the full check. After acquiring the
 SQLite writer lock it checks the private connection identity, data version, main and temporary schema
 versions, and total row changes. It verifies one typed journal mutation, exactly one changed row,
 and unchanged schema versions at the barrier. The checked schema has the expected tables and
@@ -293,8 +312,14 @@ A commit decision that contradicts the transaction state halts, and so does an i
 
 ### Rollback decisions
 
-Each started effect moves through `UNDO_STARTED` to `UNDONE`. "External" means a state that is neither the effect's preimage nor its postimage. Any tuple
-not listed halts.
+Ordinary undo moves through `UNDO_STARTED` to `UNDONE`. When a started effect must preserve
+another writer's entry, recovery commits `PRESERVING` before any exchange or removal. A move or
+directory can also enter `PRESERVING` from `UNDO_STARTED` when the evidence below selects
+preservation. After cleanup and its flushes, recovery commits `PRESERVED`. Pending drift never
+changes the effect journal. Only the terminal transaction writes the rollback result.
+
+"External" means a state that is neither the effect's preimage nor its postimage. Any tuple
+outside these rules halts.
 
 | `EffectVariant` | `JournalState` | Live tuple | Decision |
 | ---|---|---|--- |
@@ -319,28 +344,52 @@ not listed halts.
 | `create_directory` | `STARTED`, `UNDO_STARTED` | Target `post`, work directory the same inode | Remove both |
 | `create_directory` | `STARTED`, `UNDO_STARTED` | Target `post` or external, work directory attributable but another inode | Remove the work directory, preserve the target |
 
+On resuming `PRESERVING`, each of these decisions preserves the target or move destination.
+
+| Effect | Live tuple | Remaining work |
+| --- | --- | --- |
+| Replacement with distinct states | Target `post`, external staging | Exchange once, remove postimage staging |
+| Same replacement after exchange | External target, staging `post` or absent | Remove remaining staging |
+| File creation | Target `post` or external, staging partial, `post` or absent | Remove remaining staging |
+| Move | Source `source_pre`, external destination, anchor absent or the same inode as source | Remove remaining anchor |
+| Directory creation | Target `post` or external, work absent or an attributable empty directory with a different identity | Remove remaining work |
+
+A `PRESERVED` effect requires the cleaned form with absent scratch. A move's source may have
+been reversed further and must match its reconstructed frontier. No transition or mutation is
+repeated for a completed effect. Both markers contribute `external_drift_preserved` even when
+only metadata work remains. If an earlier effect would change a protected entry, including its
+identity, the entire proposal halts before execution. Other completed effects still require
+independent evidence.
+
+A regular file staged for creation requires comparison with the postimage blob in `STARTED`
+and `PRESERVING`, including a fresh comparison before removal. For `PRESERVED`, unexpected
+staging halts rollback without a blob comparison.
+
 A partial staging file is a strict byte prefix of the postimage blob, including an empty file for a nonempty blob. Recovery compares the bytes again
-after an interruption between recording `UNDO_STARTED` and removing staging. A prefix may itself match the replacement preimage.
+if it finds short staging beside the unchanged target in `UNDO_STARTED`. Divergent bytes halt recovery and leave the evidence intact.
+A prefix may itself match the replacement preimage.
 
 A work directory is attributable when it holds the effect's postimage, or is an empty
 directory with no permissions beyond `0o700`. A directory that recovery would remove but that is not empty halts with `directory_not_empty`. When a
 replacement has equal `pre` and `post`, the target must equal that state and rollback only removes staging. For `PENDING` and `UNDONE`, a target's
 admissible frontier states are the postimage of the latest prior `DONE` effect on that path, either preimage or postimage of a latest prior `STARTED` or
-`UNDO_STARTED` effect, or the initial surface when no prior effect on the path is `DONE`, `STARTED`, or `UNDO_STARTED`.
+`UNDO_STARTED` or `PRESERVING` effect, or the initial surface when none remains. Both
+`UNDONE` and `PRESERVED` drop out of the frontier. Reverse journals allow a `DONE` prefix, one
+optional `UNDO_STARTED` or `PRESERVING`, a sequence of `UNDONE` or `PRESERVED`, then a `PENDING` tail.
 
 Recovery distinguishes four outcomes for evidence it did not expect:
 
-- **Preservation** leaves another writer's bytes at the target and continues. An uninterrupted recovery then settles `"rolled-back"`, with
+- **Preservation** leaves another writer's bytes at the target and continues. Recovery then settles `"rolled-back"`, with
   `rollback_result` `external_drift_preserved` instead of `restored`.
 - **Refusal** (`PreconditionRefused`, `ProjectApprovalRefused`, `PendingUnresolved`) declines a request. It records no halt.
 - **Halt** (`TransactionHalted`) freezes the transaction because its effects cannot be attributed safely.
 - **Invalidation** (`ChainStateInvalid`, `MetadataStoreInvalid`) means the chain or store cannot be trusted. It writes no halt row and attempts no
   rollback. A missing or corrupt blob file is in this class.
 
-Known gap in a rollback that is itself interrupted: the journal does not record that a target was preserved. If recovery stops after the preserving effect
-enters `UNDO_STARTED` and before `ROLLED_BACK` is stored, the next recovery can halt on the preserved target. If the target also equals the effect's own
-postimage (a `create_file_no_clobber` file with the same content and mode, or an empty `create_directory` directory with the same mode), it can instead
-remove that target as its own creation and record `restored`.
+Once evidence selects preservation, interruptions during rollback preserve the same external
+entry and settlement on restart, assuming no further writer intervenes. This includes a file
+or directory matching the intended postimage while distinct scratch survives. A matching
+creation first seen alone still follows ordinary undo.
 
 ### Plan execution and halts
 

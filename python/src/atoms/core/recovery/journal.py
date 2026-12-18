@@ -4,6 +4,13 @@ from dataclasses import dataclass
 from enum import Enum
 
 from atoms.core.compiler import CompiledSpec
+from atoms.core.effects import (
+    CreateDirectory,
+    CreateFileNoClobber,
+    Effect,
+    MoveNoClobber,
+    ReplaceFile,
+)
 from atoms.core.errors import ProtocolError
 from atoms.core.fingerprint import PathState
 from atoms.core.recovery.model import (
@@ -12,6 +19,7 @@ from atoms.core.recovery.model import (
     HaltDiagnostic,
     HaltReason,
     JournalState,
+    RollbackResult,
     TransactionState,
 )
 from atoms.core.recovery.snapshot import RecoverySnapshot
@@ -105,10 +113,10 @@ def _reverse_language(states: tuple[JournalState, ...]) -> bool:
     for state in states:
         if phase == 0 and state is JournalState.DONE:
             continue
-        if phase == 0 and state is JournalState.UNDO_STARTED:
+        if phase == 0 and state in {JournalState.UNDO_STARTED, JournalState.PRESERVING}:
             phase = 1
             continue
-        if state is JournalState.UNDONE and phase in {0, 1, 2}:
+        if state in {JournalState.UNDONE, JournalState.PRESERVED} and phase in {0, 1, 2}:
             phase = 2
             continue
         if state is JournalState.PENDING:
@@ -124,10 +132,42 @@ def _rolled_back_language(states: tuple[JournalState, ...]) -> bool:
         if state is JournalState.PENDING:
             pending = True
             continue
-        if state is JournalState.UNDONE and not pending:
+        if state in {JournalState.UNDONE, JournalState.PRESERVED} and not pending:
             continue
         return False
     return True
+
+
+def preservation_eligible(effect: Effect) -> bool:
+    if isinstance(effect, ReplaceFile):
+        return effect.pre != effect.post
+    return type(effect) in {CreateFileNoClobber, MoveNoClobber, CreateDirectory}
+
+
+def preservation_coherent(
+    effects: tuple[Effect, ...],
+    states: tuple[JournalState, ...],
+    state: TransactionState,
+    decision: CommitDecision,
+    result: RollbackResult | None,
+) -> bool:
+    """Check markers in spec order, after journal coverage has been established."""
+    marked = {JournalState.PRESERVING, JournalState.PRESERVED}
+    if marked.isdisjoint(states):
+        return True
+    if any(
+        journal in marked and not preservation_eligible(effect)
+        for effect, journal in zip(effects, states, strict=True)
+    ):
+        return False
+    if state not in {TransactionState.COMMITTED, TransactionState.ROLLED_BACK}:
+        return True
+    return (
+        state is TransactionState.ROLLED_BACK
+        and decision is CommitDecision.UNCOMMITTED
+        and result is RollbackResult.EXTERNAL_DRIFT_PRESERVED
+        and _rolled_back_language(states)
+    )
 
 
 def _compatible_commit_decision(
@@ -183,7 +223,10 @@ def classify_transaction_authority(
         )
 
     states = tuple(journal.state for journal in snapshot.journals)
-    if not _legal_journal_language(state, states):
+    if not _legal_journal_language(state, states) or not preservation_coherent(
+        snapshot.compiled.spec.effects, states, state,
+        snapshot.commit_decision, snapshot.rollback_result,
+    ):
         return AuthorityDecision(
             kind=AuthorityKind.HALT,
             halt_reason=HaltReason.JOURNAL_TOPOLOGY_INVALID,
@@ -308,6 +351,7 @@ def _reverse_frontier(
             JournalState.DONE,
             JournalState.STARTED,
             JournalState.UNDO_STARTED,
+            JournalState.PRESERVING,
         }
     ]
     if not candidates:
@@ -318,7 +362,7 @@ def _reverse_frontier(
         admissible = (selected.post,)
     elif journal_state is JournalState.STARTED:
         admissible = _unique_states(selected.pre, selected.post)
-    elif journal_state is JournalState.UNDO_STARTED:
+    elif journal_state in {JournalState.UNDO_STARTED, JournalState.PRESERVING}:
         admissible = _unique_states(selected.post, selected.pre)
     else:
         raise ProtocolError("reverse frontier selected an unsupported journal state")

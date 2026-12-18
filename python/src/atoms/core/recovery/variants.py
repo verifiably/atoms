@@ -472,6 +472,16 @@ def _classify_replace(
             return _decision(EffectDecisionKind.NO_ACTION, observed)
         return _halt(observed, observed)
 
+    if journal in {JournalState.PRESERVING, JournalState.PRESERVED}:
+        if live_class is EntryClass.EXTERNAL and staging_class is EntryClass.ABSENT:
+            return _preserve_live(replace, observed, remove_scratch=False)
+        if journal is JournalState.PRESERVING:
+            if live_class is EntryClass.POST and staging_class is EntryClass.EXTERNAL:
+                return _replace_exchange(replace, observed, refused=True)
+            if live_class is EntryClass.EXTERNAL and staging_class is EntryClass.POST:
+                return _preserve_live(replace, observed, remove_scratch=True)
+        return _halt(observed, observed)
+
     if journal is JournalState.STARTED:
         if (
             live_class is EntryClass.PRE
@@ -598,6 +608,15 @@ def _classify_create_file(
             return _decision(EffectDecisionKind.NO_ACTION, observed)
         return _halt(observed, observed)
 
+    if journal in {JournalState.PRESERVING, JournalState.PRESERVED}:
+        if live_class not in {EntryClass.POST, EntryClass.EXTERNAL}:
+            return _halt(observed, observed)
+        if staging_class is EntryClass.ABSENT:
+            return _preserve_live(create, observed, remove_scratch=False)
+        if journal is JournalState.PRESERVING and staging_class in {EntryClass.PREFIX, EntryClass.POST}:
+            return _preserve_live(create, observed, remove_scratch=True)
+        return _halt(observed, observed)
+
     if journal is JournalState.STARTED:
         if (
             live_class is EntryClass.ABSENT
@@ -626,20 +645,20 @@ def _classify_create_file(
             live_class is EntryClass.POST
             and staging_class in {EntryClass.PREFIX, EntryClass.POST}
         ):
-            return _refuse_create_live(
+            return _preserve_live(
                 create,
                 observed,
-                remove_staging=True,
+                remove_scratch=True,
             )
         if (
             live_class is EntryClass.EXTERNAL
             and staging_class
             in {EntryClass.ABSENT, EntryClass.PREFIX, EntryClass.POST}
         ):
-            return _refuse_create_live(
+            return _preserve_live(
                 create,
                 observed,
-                remove_staging=staging_class is not EntryClass.ABSENT,
+                remove_scratch=staging_class is not EntryClass.ABSENT,
             )
     elif journal is JournalState.DONE:
         if (
@@ -691,16 +710,16 @@ def _remove_live_creation(
     )
 
 
-def _refuse_create_live(
-    effect: CreateFileNoClobber,
+def _preserve_live(
+    effect: CreateFileNoClobber | ReplaceFile | CreateDirectory,
     observed: JointObservation,
     *,
-    remove_staging: bool,
+    remove_scratch: bool,
 ) -> EffectDecision:
     steps: tuple[RecoveryStep, ...] = (
         _preserve(PersistentNode(effect.path)),
     )
-    if remove_staging:
+    if remove_scratch:
         steps = (*steps, _remove_scratch(effect, observed))
     return _decision(
         EffectDecisionKind.REFUSED_PRESERVE_LIVE,
@@ -813,7 +832,6 @@ def _classify_move(
     effect: Effect,
     frontiers: tuple[PathFrontier, ...],
 ) -> EffectDecision:
-    del frontiers
     if type(effect) is not MoveNoClobber:
         raise ProtocolError("move classifier received the wrong effect variant")
     move = cast(MoveNoClobber, effect)
@@ -848,6 +866,24 @@ def _classify_move(
             and anchor_class is EntryClass.ABSENT
         ):
             return _decision(EffectDecisionKind.NO_ACTION, observed)
+        return _halt(observed, observed)
+
+    if journal in {JournalState.PRESERVING, JournalState.PRESERVED}:
+        if destination_class is not EntryClass.EXTERNAL:
+            return _halt(observed, observed)
+        if journal is JournalState.PRESERVED:
+            # Earlier effects can already have reversed the source.
+            if _entry_state(source) not in _frontier_map(frontiers)[move.source].admissible_states:
+                return _halt(observed, observed)
+        elif source_class is not EntryClass.PRE:
+            return _halt(observed, observed)
+        if anchor_class is EntryClass.ABSENT:
+            return _decision(
+                EffectDecisionKind.PRESERVE_EXTERNAL, observed,
+                steps=(_preserve(PersistentNode(move.destination)),), refused=True,
+            )
+        if journal is JournalState.PRESERVING and anchor_class is EntryClass.PRE and source_anchor_same:
+            return _preserve_destination(move, observed)
         return _halt(observed, observed)
 
     if journal is JournalState.DONE:
@@ -914,16 +950,20 @@ def _classify_move(
         and anchor_class is EntryClass.PRE
         and source_anchor_same
     ):
-        return _decision(
-            EffectDecisionKind.REFUSED_PRESERVE_DESTINATION,
-            observed,
-            steps=(
-                _preserve(PersistentNode(move.destination)),
-                _remove_scratch(move, observed),
-            ),
-            refused=True,
-        )
+        return _preserve_destination(move, observed)
     return _halt(observed, observed)
+
+
+def _preserve_destination(move: MoveNoClobber, observed: JointObservation) -> EffectDecision:
+    return _decision(
+        EffectDecisionKind.REFUSED_PRESERVE_DESTINATION,
+        observed,
+        steps=(
+            _preserve(PersistentNode(move.destination)),
+            _remove_scratch(move, observed),
+        ),
+        refused=True,
+    )
 
 
 def _move_entry_class(
@@ -1103,6 +1143,15 @@ def _classify_directory(
             return _remove_live_directory(directory, observed)
         return _halt(observed, observed)
 
+    if journal in {JournalState.PRESERVING, JournalState.PRESERVED}:
+        if live_class not in {EntryClass.POST, EntryClass.EXTERNAL}:
+            return _halt(observed, observed)
+        if work_class is EntryClass.ABSENT:
+            return _preserve_live(directory, observed, remove_scratch=False)
+        if journal is JournalState.PRESERVED or same_identity or not work_attributable:
+            return _halt(observed, observed)
+        return _preserve_directory(directory, observed, work)
+
     if journal not in {JournalState.STARTED, JournalState.UNDO_STARTED}:
         return _halt(observed, observed)
 
@@ -1196,26 +1245,18 @@ def _classify_directory(
         and work_attributable
         and not same_identity
     ):
-        if not _directory_is_empty(
-            observed,
-            ScratchNode(directory.effect_id, required_scratch_role(directory)),
-            work,
-        ):
-            return _halt(
-                observed,
-                observed,
-                reason=HaltReason.DIRECTORY_NOT_EMPTY,
-            )
-        return _decision(
-            EffectDecisionKind.REFUSED_PRESERVE_LIVE,
-            observed,
-            steps=(
-                _preserve(PersistentNode(directory.path)),
-                _remove_scratch(directory, observed),
-            ),
-            refused=True,
-        )
+        return _preserve_directory(directory, observed, work)
     return _halt(observed, observed)
+
+
+def _preserve_directory(
+    directory: CreateDirectory, observed: JointObservation, work: ObservedEntry
+) -> EffectDecision:
+    if not _directory_is_empty(
+        observed, ScratchNode(directory.effect_id, required_scratch_role(directory)), work,
+    ):
+        return _halt(observed, observed, reason=HaltReason.DIRECTORY_NOT_EMPTY)
+    return _preserve_live(directory, observed, remove_scratch=True)
 
 
 def _is_directory_scaffold(entry: ObservedEntry) -> bool:

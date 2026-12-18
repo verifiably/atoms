@@ -139,5 +139,28 @@ def test_the_stored_ddl_has_its_terminal_semicolon_stripped():
 
 
 def test_the_version_constants_are_what_the_store_writes():
-    assert SCHEMA_VERSION == 3
+    assert SCHEMA_VERSION == 4
     assert APPLICATION_ID == int.from_bytes(b"atms", "big")
+
+
+@pytest.mark.parametrize("version,digest", [
+    (2, "4954ba2c6a7ca31a9a4cc07421f73123241b814bfd19b4bc444d71796dc73418"),
+    (3, "53b9b9a6a0ca251965d87cf0a40f6e277bfbafa8346737321c5153aadff5b32e"),
+])
+def test_historical_catalog_matches_pre_preservation_store(version, digest):
+    import hashlib
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from atoms.store import schema
+
+    statements = schema.V2_SCHEMA_STATEMENTS if version == 2 else schema.V3_SCHEMA_STATEMENTS
+    expected = schema.V2_EXPECTED_CATALOG if version == 2 else schema.V3_EXPECTED_CATALOG
+    with closing(sqlite3.connect(":memory:")) as db:
+        for statement in statements:
+            db.execute(statement)
+        actual = frozenset(db.execute("SELECT type, name, tbl_name, sql FROM sqlite_schema"))
+    assert actual == expected
+    encoded = json.dumps(sorted(actual), separators=(",", ":")).encode("ascii")
+    assert hashlib.sha256(encoded).hexdigest() == digest

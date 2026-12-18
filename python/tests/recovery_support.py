@@ -103,7 +103,9 @@ def create_snapshot(
     staged = ObservedFile(F, EntryIdentity()) if staging is None else staging
     actual_relation: FileBuildRelation | None = (
         FileBuildRelation.EXACT
-        if relation is _DEFAULT and journal is JournalState.STARTED and type(staged) is ObservedFile
+        if relation is _DEFAULT
+        and journal in {JournalState.STARTED, JournalState.PRESERVING}
+        and type(staged) is ObservedFile
         else None
         if relation is _DEFAULT
         else cast(FileBuildRelation | None, relation)
@@ -456,7 +458,11 @@ def _file_relation(
     staging_name: str,
     journal: JournalState,
 ):
-    if journal is not JournalState.STARTED or staging_name == "absent":
+    if journal is not JournalState.STARTED and not (
+        type(effect) is CreateFileNoClobber and journal is JournalState.PRESERVING
+    ):
+        return None
+    if staging_name == "absent":
         return None
     if staging_name == "foreign":
         return None
@@ -478,7 +484,9 @@ def _transaction_fields(journal: JournalState, *, committed: bool):
             CommitDecision.COMMITTED,
             None,
         )
-    if journal in {JournalState.DONE, JournalState.UNDO_STARTED}:
+    if journal in {
+        JournalState.DONE, JournalState.UNDO_STARTED, JournalState.PRESERVING, JournalState.PRESERVED,
+    }:
         return (
             TransactionState.ROLLING_BACK,
             CommitDecision.UNCOMMITTED,
@@ -831,6 +839,8 @@ def make_directory_case(
             return OBSERVED_ABSENT
         if name == "post":
             return ObservedDirectory(D, identity, unmodeled)
+        if name == "hostile":
+            return ObservedDirectory(DirectoryState(0o777), identity, unmodeled)
         if name == "scaffold":
             return ObservedDirectory(DirectoryState(0), identity, unmodeled)
         if name == "external":

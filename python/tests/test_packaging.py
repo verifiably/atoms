@@ -56,6 +56,7 @@ def test_the_coordinator_command_module_exports_the_approved_public_names():
         "inspect_chain",
         "inspect_chain_detached",
         "migrate_root_to_lifecycle_v3",
+        "migrate_root_to_store_v4",
         "read_chain",
         "read_lifecycle_state",
         "read_path_state",
