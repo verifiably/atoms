@@ -55,7 +55,7 @@ from atoms.core.recovery import (
 )
 from atoms.core.recovery.variants import EffectDecision, classify_effect
 from atoms.core.spec import build_spec
-from tests.recovery_support import make_directory_descendant_case
+from tests.fixtures.core.recovery.recovery_support import make_directory_descendant_case
 from tests.support import DIGEST, D, F, G
 
 _PLAN_TYPES = {ActionPlan, HaltPlan, NoRecoveryPlan}
@@ -1178,7 +1178,7 @@ def _check_preservation_cuts(source, expected_live, expected_journals):
     "move", "move-undo", "file", "partial", "external", "external-absent",
 ])
 def test_preservation_survives_every_second_cut(case):
-    from tests import recovery_support as support
+    from tests.fixtures.core.recovery import recovery_support as support
 
     origin = JournalState.UNDO_STARTED if case.endswith("-undo") else JournalState.STARTED
     if case == "replacement":
@@ -1295,7 +1295,7 @@ def test_preservation_rejects_an_earlier_transform_of_protected_path(monkeypatch
 @pytest.mark.parametrize("journal", [JournalState.PRESERVING, JournalState.PRESERVED])
 def test_preservation_cannot_authorize_hostile_evidence(journal):
     from atoms.core.recovery import HaltReason
-    from tests import recovery_support as support
+    from tests.fixtures.core.recovery import recovery_support as support
 
     cases = [
         support.make_create_file_case("absent", "post", journal),
@@ -1327,7 +1327,7 @@ def test_preservation_cannot_authorize_hostile_evidence(journal):
 
 def test_preservation_requires_empty_work():
     from atoms.core.recovery import HaltReason
-    from tests.recovery_support import make_directory_case
+    from tests.fixtures.core.recovery.recovery_support import make_directory_case
 
     source, _ = make_directory_case("post", "post", "different", True, JournalState.PRESERVING)
     plan = classify_recovery(source)
@@ -1336,7 +1336,7 @@ def test_preservation_requires_empty_work():
 
 
 def test_preservation_keeps_unmarked_matching_creation_on_ordinary_undo():
-    from tests import recovery_support as support
+    from tests.fixtures.core.recovery import recovery_support as support
 
     for journal in (JournalState.STARTED, JournalState.UNDO_STARTED):
         for source, _ in (
@@ -1371,7 +1371,7 @@ def test_preservation_detects_a_change_of_identity_at_equal_state():
     from dataclasses import replace
 
     from atoms.core.recovery.journal import reconstruct_frontiers
-    from tests.recovery_support import make_replace_case
+    from tests.fixtures.core.recovery.recovery_support import make_replace_case
 
     source, _ = make_replace_case("post", "pre", JournalState.DONE)
     proposal = classify_effect(source, 0, reconstruct_frontiers(source))

@@ -32,7 +32,7 @@ from atoms.core.recovery import (
     build_recovery_snapshot,
 )
 from atoms.core.spec import build_spec
-from tests.recovery_support import compiled_create, create_snapshot, create_topology
+from tests.fixtures.core.recovery.recovery_support import compiled_create, create_snapshot, create_topology
 from tests.support import DIGEST, F, G
 
 

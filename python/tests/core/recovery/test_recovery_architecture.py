@@ -17,6 +17,7 @@ from tests.architecture_support import (
 )
 
 _CLASSIFIER_MODULE = "atoms.core.recovery.classifier"
+_SUITE_PATTERN = "test_*.py"
 
 
 def _imports_classifier(source: str, *, package: str) -> bool:
@@ -50,7 +51,7 @@ def test_recovery_does_not_accept_raw_transaction_spec():
 
 def test_classifier_journal_and_variants_ignore_dependencies():
     root = (
-        Path(__file__).parents[1]
+        Path(__file__).parents[3]
         / "src"
         / "atoms"
         / "core"
@@ -70,7 +71,7 @@ def test_classifier_journal_and_variants_ignore_dependencies():
 
 def test_authorization_imports_only_the_shared_classifier_guard():
     source_path = (
-        Path(__file__).parents[1]
+        Path(__file__).parents[3]
         / "src"
         / "atoms"
         / "core"
@@ -158,23 +159,19 @@ import atoms.core.recovery
 
 
 def test_recovery_fixture_registry_covers_every_test_argument():
-    tests_root = Path(__file__).parent
-    registered = fixture_names(tests_root / "conftest.py")
-    assert unregistered_test_arguments(
-        tests_root, registered, "test_recovery_*.py"
-    ) == set()
+    suite = Path(__file__).parent
+    registered = fixture_names(suite.parents[1] / "conftest.py")
+    assert unregistered_test_arguments(suite, registered, _SUITE_PATTERN) == set()
 
 
 def test_recovery_fixture_registry_scans_test_class_methods(tmp_path):
-    (tmp_path / "test_recovery_nested.py").write_text(
+    (tmp_path / "test_nested.py").write_text(
         "class TestNested:\n"
         "    def test_uses_fixture(self, missing_fixture):\n"
         "        pass\n",
         encoding="utf-8",
     )
 
-    assert unregistered_test_arguments(
-        tmp_path, set(), "test_recovery_*.py"
-    ) == {
+    assert unregistered_test_arguments(tmp_path, set(), _SUITE_PATTERN) == {
         "missing_fixture"
     }

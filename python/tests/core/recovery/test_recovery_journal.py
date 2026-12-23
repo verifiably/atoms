@@ -28,7 +28,7 @@ from atoms.core.recovery.journal import (
     reconstruct_frontiers,
 )
 from atoms.core.spec import build_spec
-from tests.recovery_support import create_snapshot
+from tests.fixtures.core.recovery.recovery_support import create_snapshot
 from tests.support import DIGEST, F, G
 
 
@@ -443,7 +443,7 @@ def test_malformed_transaction_state_raises_protocol_error():
 @pytest.mark.parametrize("journal", [JournalState.PRESERVED, JournalState.PRESERVING])
 def test_preservation_authority_precedes_observation_and_detach(active, journal):
     from atoms.core.recovery import HaltPlan, ObservedContended, RollbackResult, classify_recovery
-    from tests.recovery_support import make_delete_case, make_noop_replace_case
+    from tests.fixtures.core.recovery.recovery_support import make_delete_case, make_noop_replace_case
 
     for factory in (lambda: make_delete_case("pre", "absent", journal),
                     lambda: make_noop_replace_case("absent", journal)):
@@ -484,7 +484,7 @@ def test_preservation_authority_precedes_observation_and_detach(active, journal)
     ("started preserved pending", False),
 ])
 def test_preservation_reverse_language(labels, valid):
-    from tests.recovery_support import make_three_effect_snapshot
+    from tests.fixtures.core.recovery.recovery_support import make_three_effect_snapshot
 
     first, second, third = labels.split()
     states = (JournalState(first), JournalState(second), JournalState(third))

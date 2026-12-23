@@ -59,7 +59,7 @@ and `host-budget run`); never call `pytest`, `ruff`, or `pyright` directly.
   `fs/audit.py`, `fs/linux.py`, and `fs/syscalls/`; only `fs/platform.py` constructs
   `LinuxBackend`, and only `coordinator/root.py` constructs `AuditedBackend` and calls
   production `bind` with `CERTIFIED_ALLOWLIST` (`tests/test_fs_architecture.py`,
-  `tests/test_recovery_architecture.py`).
+  `tests/core/recovery/test_recovery_architecture.py`).
 - **Explicit public surface.** `atoms.coordinator.commands.__all__` is pinned by
   `tests/test_packaging.py`; update both deliberately when changing public commands.
 - **Pytest verbosity and xdist isolation.** `pyproject.toml` already sets `addopts = "-q"`

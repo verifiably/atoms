@@ -28,7 +28,7 @@ from atoms.core.recovery import (
     classify_recovery,
     reduce_recovery_plan_prefix,
 )
-from tests.recovery_support import (
+from tests.fixtures.core.recovery.recovery_support import (
     create_snapshot,
     make_directory_descendant_case,
     reallocate_joint_identities,

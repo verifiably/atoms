@@ -31,7 +31,7 @@ from atoms.core.recovery.plan import (
     _new_halt_plan,
     _new_no_recovery_plan,
 )
-from tests.recovery_support import create_snapshot
+from tests.fixtures.core.recovery.recovery_support import create_snapshot
 
 
 def _halt_diagnostic() -> HaltDiagnostic:

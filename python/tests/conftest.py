@@ -75,22 +75,7 @@ def pytest_runtest_teardown(item, nextitem):
         raise
 
 
-from tests.fs_support import (
-    build_test_allowlist,
-    casefold_volume_or_reason,
-    ext4_feature_masks_or_skip_reason,
-    ext4_volume_or_skip_reason,
-    find_distinct_mount,
-    make_bound_volume,
-    make_fake_backend,
-    make_fdinfo_text,
-    make_metadata_root,
-    make_mountinfo_text,
-    make_project_root,
-    make_test_allowlist,
-    test_volume_or_skip_reason,
-)
-from tests.recovery_support import (
+from tests.fixtures.core.recovery.recovery_support import (
     make_classifier_plan,
     make_committed_halt_source,
     make_committed_repeated_replace_snapshot,
@@ -121,6 +106,21 @@ from tests.recovery_support import (
     make_three_effect_snapshot,
     make_two_effect_snapshot,
     make_undone_drift_case,
+)
+from tests.fs_support import (
+    build_test_allowlist,
+    casefold_volume_or_reason,
+    ext4_feature_masks_or_skip_reason,
+    ext4_volume_or_skip_reason,
+    find_distinct_mount,
+    make_bound_volume,
+    make_fake_backend,
+    make_fdinfo_text,
+    make_metadata_root,
+    make_mountinfo_text,
+    make_project_root,
+    make_test_allowlist,
+    test_volume_or_skip_reason,
 )
 
 

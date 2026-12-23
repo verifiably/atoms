@@ -14,7 +14,7 @@ from atoms.core.recovery.variants import (
     classify_committed_cleanup,
     classify_effect,
 )
-from tests.recovery_support import make_directory_descendant_case
+from tests.fixtures.core.recovery.recovery_support import make_directory_descendant_case
 
 
 @pytest.mark.parametrize("symlink", [False, True], ids=["file", "symlink"])

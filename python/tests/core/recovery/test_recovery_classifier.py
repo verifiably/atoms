@@ -37,7 +37,7 @@ from atoms.core.recovery import (
     reduce_recovery_plan_prefix,
 )
 from atoms.core.recovery.variants import EffectDecision, EffectDecisionKind
-from tests.recovery_support import (
+from tests.fixtures.core.recovery.recovery_support import (
     create_snapshot,
     make_committed_halt_source,
 )

@@ -49,7 +49,7 @@ from atoms.core.recovery import (
 from atoms.core.recovery.plan import _new_action_plan
 from atoms.core.recovery.reducer import _apply_steps, _normalize_joint_observation
 from atoms.core.spec import build_spec
-from tests.recovery_support import create_snapshot, make_move_case
+from tests.fixtures.core.recovery.recovery_support import create_snapshot, make_move_case
 from tests.support import DIGEST, D, F, G
 
 
@@ -819,7 +819,7 @@ def test_preservation_edge_matrix():
 
     from atoms.core.recovery import RollbackResult
     from atoms.core.recovery.reducer import _transition_effect
-    from tests import recovery_support as support
+    from tests.fixtures.core.recovery import recovery_support as support
 
     j = JournalState
     ordinary = {(j.STARTED, j.UNDO_STARTED), (j.DONE, j.UNDO_STARTED), (j.UNDO_STARTED, j.UNDONE)}
