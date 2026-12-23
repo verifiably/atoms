@@ -75,6 +75,11 @@ def test_valid_relative_file_and_anchor_links_pass(tmp_path: Path) -> None:
             ),
             "AGENTS.md": "# Agents\n\nSee [README](README.md#project).\n",
             "python/README.md": "# Python\n\nSee [records](../docs/records.md).\n",
+            "python/AGENTS.md": (
+                "# Python Agents\n\n"
+                "See [root](../AGENTS.md#agents) and "
+                "[records](../docs/records.md#roots-and-reserved-names).\n"
+            ),
             "docs/records.md": (
                 "# Records\n\n"
                 "## `Roots` and reserved names\n\n"
@@ -180,3 +185,31 @@ def test_inline_code_link_label_is_checked(tmp_path: Path) -> None:
     errors = check_repository_links(repo)
     assert len(errors) == 1
     assert "docs/missing.md" in errors[0]
+
+
+def test_subsystem_agents_guide_links_are_checked(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(
+        repo,
+        {
+            "AGENTS.md": "# Agents\n",
+            "docs/records.md": "# Records\n",
+            "python/AGENTS.md": (
+                "# Python Agents\n\n"
+                "Missing [doc](../docs/missing.md), "
+                "bad [anchor](../docs/records.md#nope), "
+                "untracked [file](../docs/untracked.md), and "
+                "escape [out](../../outside.md).\n"
+            ),
+        },
+    )
+    untracked = repo / "docs" / "untracked.md"
+    untracked.write_text("# Untracked\n", encoding="utf-8")
+
+    findings = check_repository_links(repo)
+    assert len(findings) == 4
+    assert any("python/AGENTS.md:3:" in item and "../docs/missing.md" in item and "does not exist" in item for item in findings)
+    assert any("python/AGENTS.md:3:" in item and "../docs/records.md#nope" in item and "missing heading anchor" in item for item in findings)
+    assert any("python/AGENTS.md:3:" in item and "../docs/untracked.md" in item and "not tracked by git" in item for item in findings)
+    assert any("python/AGENTS.md:3:" in item and "../../outside.md" in item and "escapes repository root" in item for item in findings)
+    assert main([str(repo)]) == 1

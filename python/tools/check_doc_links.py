@@ -69,7 +69,7 @@ def _tracked_files(root: Path) -> set[str]:
 
 def _candidate_doc_files(root: Path) -> list[Path]:
     candidates: list[Path] = []
-    for rel in ("README.md", "AGENTS.md", "python/README.md"):
+    for rel in ("README.md", "AGENTS.md", "python/README.md", "python/AGENTS.md"):
         path = root / rel
         if path.is_file():
             candidates.append(path)

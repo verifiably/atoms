@@ -1,0 +1,8 @@
+# What this subsystem is. `python3 ../tools/ops-docs write` (or `just docs` at the
+# repository root) renders it into python/README.md and python/AGENTS.md.
+# Reference: ops docs/project-guides.md (Identity records).
+name = "verifiably-atoms"
+purpose = "Python implementation of the atoms filesystem effect engine"
+abstract = """
+The Python distribution (`verifiably-atoms`, namespace `atoms`) implementing the crash-safe filesystem effect engine: pure transaction compilation and recovery, Linux capability backend and volume binding, SQLite WAL metadata store, tamper-evident project chains, and the lease coordinator. Consumed by `beliefs` on certified ext4 volumes.
+"""

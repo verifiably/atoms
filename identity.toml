@@ -8,7 +8,7 @@ abstract = """
 A transaction records its plan before touching files, then finishes, rolls back or halts with evidence that identifies its changes. To the chain, an ensured file is indistinguishable from one an outside writer left. Domain-neutral, for programs that keep records as files on one host with cooperating processes and certified filesystems.
 """
 authority = ["docs/records.md", "docs/protocol.md", "docs/durability.md"]
-subsystems = []
+subsystems = ["python"]
 
 [documents]
 standard = 1
