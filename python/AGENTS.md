@@ -53,8 +53,9 @@ and `host-budget run`); never call `pytest`, `ruff`, or `pyright` directly.
   declares `import-namespaces = ["atoms"]` and `import-names` for the five subpackages).
   Keep `py.typed` markers in subpackages intact (`tests/test_packaging.py`).
 - **Strict layers and facade boundary.** Dependencies point downward only
-  (`coordinator -> {store, chain, fs, core}`; `{store, chain, fs} -> core`; `core` stays
-  pure and never imports `fs`). Mutating `os.*` calls and descriptor closes stay inside
+  (`coordinator -> {store, chain, fs, core}`; `{store, chain} -> {fs, core}`;
+  `fs -> core`; `chain` never imports `coordinator` or `store`, and `core` stays pure and
+  never imports `fs`). Mutating `os.*` calls and descriptor closes stay inside
   `fs/audit.py`, `fs/linux.py`, and `fs/syscalls/`; only `fs/platform.py` constructs
   `LinuxBackend`, and only `coordinator/root.py` constructs `AuditedBackend` and calls
   production `bind` with `CERTIFIED_ALLOWLIST` (`tests/test_fs_architecture.py`,
