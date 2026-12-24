@@ -9,7 +9,7 @@ designated checks, and the `Sweeper` behind the `cut_matrix` fixture.
 from __future__ import annotations
 
 import contextlib
-import errno
+import dataclasses
 import hashlib
 import itertools
 import sqlite3
@@ -25,7 +25,16 @@ from atoms.persistence_cut.cells import (
     complete_named_cell,
     named_tuples,
 )
-from atoms.persistence_cut.judge import CellResult, Refused, run_cell, world_digest
+from atoms.persistence_cut.judge import (
+    HALT,
+    REFUSAL,
+    CellResult,
+    RecoverySpy,
+    Refused,
+    hook_outcome,
+    run_cell,
+    world_digest,
+)
 from atoms.persistence_cut.projection import inspect
 from atoms.persistence_cut.rebuild import (
     create_roots,
@@ -48,7 +57,14 @@ from atoms.persistence_cut.sabotage import (
 )
 from atoms.persistence_cut.state import Skip, apply_survivors, durable_state, maximal_survivors
 from atoms.persistence_cut.stream import Commit, Mutation, Seed, Stream, Unit
-from atoms.persistence_cut.sweep import enumerate_cells
+from atoms.persistence_cut.sweep import (
+    SweepReport,
+    enumerate_cells,
+    fresh_roots,
+    sweep_cells,
+    with_accounting,
+)
+from atoms.persistence_cut.workload import CutRoot
 
 # --- top-level recording -----------------------------------------------------------
 
@@ -127,62 +143,62 @@ def durable_projection(project_root, metadata_root, storage, allowlist) -> dict 
     )
 
 
-def enter_lease(
-    project_root: Path, metadata_root: Path, captured, *, storage, monkeypatch, allowlist
-) -> str:
+def open_lease(root: CutRoot, *, storage, monkeypatch, allowlist) -> None:
     """One fresh lease entry -- the real composition root, recovery running at entry.
 
-    With its keywords bound it is the `enter` hook `run_cell` takes: it returns
-    `"resolved"` or `"halted"`, or raises `Refused`.
+    With its keywords bound it is the hook a synthetic sweep observes through: it returns
+    nothing, since a scenario has no reader of its own, and whatever recovery raises
+    propagates for the sweep to read.
 
-    The spy is installed on `atoms.coordinator.recover.classify_recovery`
-    (`recover.py:59` binds the name at import from `atoms.core.recovery`, and
-    `recover.resolve` calls it once per resolution at `recover.py:712`), which is the
-    lease-entry recovery's classification point -- `commit.py`/`execute.py` hold their
-    own bindings for the originating-command routes, and patching those would capture
-    nothing here.
-
-    `CERTIFIED_ALLOWLIST` is patched here too, not left to whatever an earlier recording
+    `CERTIFIED_ALLOWLIST` is patched here, not left to whatever an earlier recording
     happened to leave installed: `root.py` is the single production bind call site and it ships empty, so a lease entry that did not patch it would refuse
     every volume -- and one that relied on a *leaked* patch would silently depend on the
     recording's roots still being the same mount.
     """
-    from atoms.chain.errors import ChainStateInvalid
-    from atoms.coordinator import recover, root
-    from atoms.core.errors import TransactionHalted
-    from atoms.store.errors import MetadataStoreInvalid
+    from atoms.coordinator import root as composition_root
 
     with monkeypatch.context() as patched:
-        classify = recover.classify_recovery
+        patched.setattr(composition_root, "CERTIFIED_ALLOWLIST", allowlist)
+        with composition_root._recovery_lease(
+            select_backend(), str(root.project_root), str(root.metadata_root), storage
+        ):
+            pass
 
-        def capture(snapshot):
-            plan = classify(snapshot)
-            captured.append((snapshot, plan))
-            return plan
 
-        patched.setattr(recover, "classify_recovery", capture)
-        patched.setattr(root, "CERTIFIED_ALLOWLIST", allowlist)
+def enter_lease(
+    project_root: Path, metadata_root: Path, captured, *, storage, monkeypatch, allowlist
+) -> str:
+    """One fresh lease entry, with its outcome read for a caller that judges a world
+    itself: the certification guest, which recovers a mounted volume and not a cell.
+
+    Appends each classification recovery made to `captured` (`judge.RecoverySpy`), and
+    returns `"resolved"` or `"halted"`, or raises `Refused` for an access refusal, as
+    `judge.hook_outcome` reads what the entry raised. Anything else propagates.
+    """
+    with monkeypatch.context() as patched:
+        spy = RecoverySpy(patched)
         try:
-            with root._recovery_lease(
-                select_backend(), str(project_root), str(metadata_root), storage
-            ):
-                pass
-        except TransactionHalted:
-            return "halted"
-        except PermissionError as refused:
-            raise Refused(f"{type(refused).__name__}: {refused}") from refused
-        except OSError as refused:
-            if refused.errno not in {errno.EACCES, errno.EPERM}:
-                raise
-            raise Refused(f"{type(refused).__name__}: {refused}") from refused
-        except (ChainStateInvalid, MetadataStoreInvalid) as refused:
-            raise Refused(f"{type(refused).__name__}: {refused}") from refused
+            open_lease(
+                CutRoot(Path(project_root), Path(metadata_root)),
+                storage=storage,
+                monkeypatch=patched,
+                allowlist=allowlist,
+            )
+        except Exception as raised:
+            outcome = hook_outcome(raised)
+            if outcome.kind == HALT:
+                return "halted"
+            if outcome.kind == REFUSAL:
+                raise Refused(outcome.reason) from raised
+            raise
+        finally:
+            captured.extend(spy.drain())
     return "resolved"
 
 
 def cell_roots(ext4_volume: Path, slot: str) -> tuple[Path, Path]:
     """The roots a cell named `slot` is reconstructed into, named here rather than spelled
-    twice: a caller that passes `retain=True` needs to find them afterwards."""
+    twice: a caller that keeps a judged cell's roots needs to find them afterwards."""
     return Path(ext4_volume) / f"{slot}-project", Path(ext4_volume) / f"{slot}-metadata"
 
 
@@ -195,8 +211,8 @@ def run_cell_in_a_fresh_process(
 ) -> dict:
     """Reconstruct one cell and run its **first** recovery in a fresh process.
 
-    Steps 1 and 2 of `run_cell` are performed identically -- reconstruct, then
-    `realign_durable_identities` before anything recovers, then the family's drift -- and
+    The rebuild is `run_cell`'s own -- reconstruct, then `realign_durable_identities`
+    before anything recovers, then the family's drift -- and
     the lease entry that follows is `tests/fixtures/coordinator/coordinator_child.py`, the same child the kill
     matrix's `_recover` spawns, rather than an in-process `root._recovery_lease`. The
     child builds its own allowlist from its own roots, so nothing about the parent's
@@ -219,8 +235,8 @@ def run_cell_in_a_fresh_process(
     reconstruct(cell.state, project_root, metadata_root)
     realign_durable_identities(project_root, metadata_root)
     if drift is not None:
-        # Same carve-out as `run_cell`: a cut predating the drift target's own directory
-        # simply runs undrifted.
+        # Same carve-out as the sweep's (`Sweeper._drift`): a cut predating the drift
+        # target's own directory simply runs undrifted.
         with contextlib.suppress(FileNotFoundError, NotADirectoryError):
             drift(Path(project_root))
     try:
@@ -424,7 +440,7 @@ def blob_integrity_failures(metadata_root: Path) -> tuple[str, ...]:
 def _blob_integrity_failed(designated: Designated) -> bool:
     """Arm 1, judged on the reconstructed store before recovery touches it.
 
-    Measured (Task 9): recovery over the sabotaged world resolves *cleanly* -- the
+    Measured: recovery over the sabotaged world resolves *cleanly* -- the
     record is still `PREPARED`, so the plan undoes nothing, and nothing else ever opens
     the missing blob. `list_unindexed_blobs` walks the leaves that are present and so
     cannot see an indexed digest with no leaf either, which is why not one of the
@@ -565,51 +581,6 @@ def sabotage_arm(name: str, scenario: str) -> Sabotage:
 
 
 @dataclass(frozen=True)
-class SweepReport:
-    """One scenario's sweep. `cells`/`deduped`/`skips` come from `enumerate_cells`'
-    accounting; the three failure tuples are empty on a healthy sweep and name the cell
-    and the fault when they are not. `subprocess_cells`/`subprocess_disagreements` are
-    Task 7's placement axis, and `designated_failures` names every the specification designated
-    check that failed -- empty on an unsabotaged sweep, and, on a `sabotage=` run,
-    exactly the sabotaged arm's marker.
-
-    **A `sabotage=` run enumerates no cells at all** (`Sweeper._sabotaged`), so only
-    `designated_failures` and `seconds` describe it. `cells` counts the designated cells
-    that ran -- one per arm of the scenario, NOT a survivor product -- and every other
-    field is a structural zero/empty meaning "not measured here", not a measured result.
-    In particular `skips == {}` is the absence of skip accounting rather than a sweep
-    that skipped nothing, so an assertion about skips, dedupes, disagreements, or the
-    placement axis must be made on an unsabotaged sweep, where they are real."""
-
-    cells: int
-    deduped: int
-    skips: dict[str, int]  # a copy: a frozen report must not alias the accounting's dict
-    disagreements: tuple[str, ...]
-    second_pass_violations: tuple[str, ...]
-    side_assertion_failures: tuple[str, ...]
-    named_tuple_cells_ran: int
-    preserved_drift_cells: int
-    subprocess_cells: int
-    subprocess_disagreements: tuple[str, ...]
-    designated_failures: tuple[str, ...]
-    # How many of `subprocess_cells` halted. The placement arm's sharpest assertion is
-    # that the persisted halt diagnostic compares byte-exactly across processes, and a
-    # scenario whose cells never halt asserts that vacuously -- so the count is reported
-    # and a directed test requires it to be nonzero where halts are expected.
-    subprocess_halt_cells: int = 0
-    classified_cells: int = 0
-    halted_cells: int = 0
-    plan_halted_cells: int = 0
-    settled_cells: int = 0
-    refused_cells: int = 0
-    no_record_cells: int = 0
-    # `SweepAccounting.probe_folded`, carried through so the whole accounting of a sweep
-    # can be compared across a change to the model.
-    probe_folded: int = 0
-    seconds: float = 0.0
-
-
-@dataclass(frozen=True)
 class NamedCell:
     """One of the specification named tuples, already run. Construction asserts the cell was
     clean, so a directed test reads `result` without re-checking the sweep's invariants."""
@@ -630,7 +601,7 @@ class Sweeper:
 
     Each recording gets its own **fresh project root**, unlike `coordinator_on`'s single
     shared one: a scenario's `seed_world` builds the same paths every time, so two
-    recordings in one test (Task 7's four compound scenarios, Task 8's two directions)
+    recordings in one test (the four compound scenarios, the two move directions)
     would collide in the shared root. The test allowlist is built once per fixture, off
     a throwaway root on the same volume -- it names the resolved mount tuple and the
     storage profile, never a path, so one is valid for every cell.
@@ -675,8 +646,8 @@ class Sweeper:
         `attach_store_sequencer`'s wrapper on `Store.transaction`. Left standing, that
         wrapper appends a `Commit` event -- and takes a full `backup_db` of the
         *recording's* database -- for every store transaction any later recovery in the
-        same test performs, and a second recording in one test (Task 7 sweeps four
-        scenarios) would nest a second wrapper inside the first. A private
+        same test performs, and a second recording in one test (the compound sweep
+        records four scenarios) would nest a second wrapper inside the first. A private
         `MonkeyPatch` undone here scopes both to the recording that needs them; the
         `Stream` it produced is plain data and outlives them.
         """
@@ -701,24 +672,62 @@ class Sweeper:
         finally:
             recording.undo()
 
-    def _enter(self):
-        """`run_cell`'s recovery hook: `enter_lease` under this sweep's test allowlist."""
+    def _observe(self):
+        """The hook a synthetic sweep observes through: `open_lease` under this sweep's
+        test allowlist."""
         return partial(
-            enter_lease,
+            open_lease,
             storage=self._storage,
             monkeypatch=self._monkeypatch,
             allowlist=self.allowlist(),
         )
 
-    def _run(self, name: str, cell: Cell, stream: Stream, drift) -> CellResult:
-        return run_cell(
-            cell,
+    def _roots(self, label: str):
+        """Fresh roots for each cell, named for `label` and numbered as they are given."""
+        return fresh_roots(
+            lambda: CutRoot(*cell_roots(self._volume, f"{label}-{next(self._slots)}"))
+        )
+
+    @staticmethod
+    def _drift(planted):
+        """A scenario's drift as the sweep's `after_rebuild`.
+
+        A cut early enough to predate the drift target's own directory cannot be drifted
+        at all: the blocker is written into `d/`, which several cells legitimately do
+        not have. That is a property of the cell, not a failure: the drift family's
+        obligation ("the external blocker survives recovery") is over the cells that could
+        carry a blocker, counted in `preserved_drift_cells`. Only the missing-target
+        errors are absorbed; any other failure inside a drift callable is a bug in the
+        callable and propagates.
+        """
+        if planted is None:
+            return None
+
+        def after_rebuild(project_root: Path, metadata_root: Path) -> None:
+            with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                planted(Path(project_root))
+
+        return after_rebuild
+
+    def _sweep(self, label: str, stream: Stream, cells, planted, on_result=None) -> SweepReport:
+        """`cells` of a bare stream through the sweep: fresh roots, the lease entry behind
+        the hook, nothing owed at any position, and the last row of the store projected."""
+        import pytest
+
+        return sweep_cells(
             stream,
-            cell_roots(self._volume, f"{name}-{next(self._slots)}"),
-            self._storage,
-            enter=self._enter(),
+            cells,
+            txid=None,
+            roots=self._roots(label),
+            observe=self._observe(),
+            expect=lambda position: None,
+            storage=self._storage,
             allowlist=self.allowlist(),
-            drift=drift,
+            # Made for this call: the sweep undoes every patch on the patcher it is given.
+            patcher=pytest.MonkeyPatch(),
+            earlier_records=None,
+            after_rebuild=self._drift(planted),
+            on_result=on_result,
         )
 
     def __call__(
@@ -790,55 +799,30 @@ class Sweeper:
         cells, accounting = enumerate_cells(stream)
         named = named_tuples(stream)
 
-        disagreements: list[str] = []
-        second_pass: list[str] = []
-        side: list[str] = []
-        totals = {
-            "classified": 0,
-            "halted": 0,
-            "plan_halted": 0,
-            "assembly_halted": 0,
-            "refused": 0,
-            "no_record": 0,
-            "settled": 0,
-            "drift": 0,
-        }
-
-        def absorb(label: str, cell: Cell, result: CellResult) -> None:
-            where = f"{scenario_name} {label} cut={cell.cut}"
-            if result.disagreement is not None:
-                disagreements.append(f"{where}: {result.disagreement}")
-            if result.second_pass_violation is not None:
-                second_pass.append(f"{where}: {result.second_pass_violation}")
-            side.extend(f"{where}: {item}" for item in result.side_assertion_failures)
-            totals["classified"] += min(result.counts["classified"], 1)
-            totals["halted"] += result.counts["halted"]
-            totals["plan_halted"] += result.counts["plan_halted"]
-            totals["assembly_halted"] += result.counts["assembly_halted"]
-            totals["refused"] += result.counts["refused"]
-            totals["no_record"] += result.counts["no_record"]
-            totals["settled"] += result.counts["settled"]
-            totals["drift"] += result.counts["drift_preserved"]
-
         # Retained only for the placement arm, which needs each cell's verdict *after*
         # the whole sweep to select the recovery model-halt ones. A `CellResult` carries the cell's
         # entire post-recovery world tree, and the compound sweeps run ~300 of them, so
         # an unconditional list would hold every tree of every cell alive to the end of
         # the sweep for nothing.
+        named_cells = {
+            tuple_name: complete_named_cell(named_cell, stream)
+            for tuple_name, named_cell in sorted(named.items())
+        }
+        labels = [f"cell {index}" for index in range(len(cells))] + list(named_cells)
+        named_labels = set(named_cells)
         ran: list[tuple[str, Cell, CellResult]] = []
-        for index, cell in enumerate(cells):
-            result = self._run(scenario_name, cell, stream, planted)
-            absorb(f"cell {index}", cell, result)
-            if subprocess_subset:
-                ran.append((f"cell {index}", cell, result))
-        named_labels = set()
-        for tuple_name, named_cell in sorted(named.items()):
-            cell = complete_named_cell(named_cell, stream)
-            result = self._run(scenario_name, cell, stream, planted)
-            absorb(tuple_name, cell, result)
-            named_labels.add(tuple_name)
-            if subprocess_subset:
-                ran.append((tuple_name, cell, result))
+
+        def keep(cell: Cell, result: CellResult) -> None:
+            ran.append((labels[len(ran)], cell, result))
+
+        swept = self._sweep(
+            scenario_name,
+            stream,
+            (*cells, *named_cells.values()),
+            planted,
+            on_result=keep if subprocess_subset else None,
+        )
+        side = [f"{scenario_name}: {item}" for item in swept.side_assertion_failures]
 
         # Contract:  reconstruction-fidelity self-check, run inside every sweep
         # rather than only at the three
@@ -897,52 +881,21 @@ class Sweeper:
 
         designated = self.designated_failures(scenario_name, stream)
 
-        # Every cell lands in exactly one outcome bucket, and the buckets must add back
-        # up to the cells run. This is the assertion that keeps the sweep honest about
-        # what it actually exercised: a regression that stopped classifying (as the
-        # pre-realignment assembly halt did, silently, for *every* record-bearing cell)
-        # moves cells between buckets rather than failing anything, so only a partition
-        # check notices. `classified` counts cells that reached `classify_recovery`,
-        # the recovery model-halts included; `assembly_halted` are halts raised before classification.
-        partition = (
-            totals["classified"]
-            + totals["assembly_halted"]
-            + totals["refused"]
-            + totals["no_record"]
-            + totals["settled"]
-        )
-        run = len(cells) + len(named)
-        if partition != run:
-            side.append(
-                f"{scenario_name}: outcome buckets do not partition the sweep -- "
-                f"classified={totals['classified']} "
-                f"assembly_halted={totals['assembly_halted']} "
-                f"refused={totals['refused']} no_record={totals['no_record']} "
-                f"settled={totals['settled']} sum={partition} cells={run}"
-            )
-
-        report = SweepReport(
-            cells=accounting.cells + len(named),
-            deduped=accounting.deduped,
-            skips=dict(accounting.skips),
-            disagreements=tuple(disagreements),
-            second_pass_violations=tuple(second_pass),
+        report = dataclasses.replace(
+            with_accounting(swept, accounting),
+            disagreements=tuple(f"{scenario_name}: {item}" for item in swept.disagreements),
+            second_pass_violations=tuple(
+                f"{scenario_name}: {item}" for item in swept.second_pass_violations
+            ),
             side_assertion_failures=tuple(side),
             named_tuple_cells_ran=len(named),
-            preserved_drift_cells=totals["drift"],
             subprocess_cells=subprocess_cells,
             subprocess_disagreements=tuple(subprocess_disagreements),
             subprocess_halt_cells=subprocess_halts,
             designated_failures=designated,
-            classified_cells=totals["classified"],
-            halted_cells=totals["halted"],
-            plan_halted_cells=totals["plan_halted"],
-            settled_cells=totals["settled"],
-            refused_cells=totals["refused"],
-            no_record_cells=totals["no_record"],
-            probe_folded=accounting.probe_folded,
             seconds=time.monotonic() - started,
         )
+        assert report.cells == accounting.cells + len(named)
         print(
             f"\n[cut-matrix] {scenario_name}: cells={report.cells} "
             f"(classified={report.classified_cells} halted={report.halted_cells} "
@@ -1018,9 +971,10 @@ class Sweeper:
 
         Each check gets its arm's designated cell, reconstructed into its own fresh
         roots -- and recovered through `run_cell` first where the arm's failure is a
-        recovery outcome. The roots are always discarded, and the `try` opens *before*
-        the reconstruction so a raise out of `run_cell`, `reconstruct`, or the check
-        itself leaves nothing behind on the volume every other cell shares.
+        recovery outcome. The roots are kept until the check has read them and are then
+        always discarded, and the `try` opens *before* they are made so a raise out of
+        `run_cell`, `reconstruct`, or the check itself leaves nothing behind on the
+        volume every other cell shares.
         """
         failures: list[str] = []
         for arm in SABOTAGE_ARMS:
@@ -1032,18 +986,10 @@ class Sweeper:
             )
             try:
                 result = None
+                create_roots(project_root, metadata_root)
                 if arm.recovers:
-                    result = run_cell(
-                        cell,
-                        stream,
-                        (project_root, metadata_root),
-                        self._storage,
-                        enter=self._enter(),
-                        allowlist=self.allowlist(),
-                        retain=True,
-                    )
+                    result = self._judge(cell, (project_root, metadata_root))
                 else:
-                    create_roots(project_root, metadata_root)
                     reconstruct(cell.state, project_root, metadata_root)
                 if arm.check(
                     Designated(stream, cell, project_root, metadata_root, result)
@@ -1088,12 +1034,53 @@ class Sweeper:
                 selected.setdefault(label, item)
         return list(selected.values())
 
+    def _judge(self, cell: Cell, roots: tuple[Path, Path], after_rebuild=None) -> CellResult:
+        """One cell judged in `roots`, which the caller made and removes: for a caller
+        that reads the recovered world itself afterwards."""
+        import pytest
+
+        patcher = pytest.MonkeyPatch()
+        try:
+            return run_cell(
+                cell,
+                roots,
+                self._storage,
+                observe=partial(self._observe(), CutRoot(*roots)),
+                spy=RecoverySpy(patcher),
+                allowlist=self.allowlist(),
+                after_rebuild=after_rebuild,
+            )
+        finally:
+            patcher.undo()
+
+    def judge_cell(self, cell: Cell, slot: str, *, drift=None, retain: bool = False) -> CellResult:
+        """Judge one cell in fresh roots named for `slot` (`cell_roots`), outside a sweep.
+
+        The roots are discarded unless `retain` is set, for a caller that reads the
+        recovered world itself and then discards them.
+        """
+        roots = cell_roots(self._volume, slot)
+        create_roots(*roots)
+        try:
+            return self._judge(cell, roots, self._drift(drift))
+        finally:
+            if not retain:
+                discard_roots(*roots)
+
     def named_cell(self, scenario_name: str, tuple_name: str, *, caught: bool = False):
         stream = self.record(scenario_name, caught=caught)
         cell = complete_named_cell(named_tuples(stream)[tuple_name], stream)
+        results: list[CellResult] = []
+        self._sweep(
+            scenario_name,
+            stream,
+            (cell,),
+            None,
+            on_result=lambda _cell, result: results.append(result),
+        )
         return NamedCell(
             scenario=scenario_name,
             tuple_name=tuple_name,
             cell=cell,
-            result=self._run(scenario_name, cell, stream, None),
+            result=results[0],
         )

@@ -35,6 +35,7 @@ from atoms.persistence_cut.workspace import (
     WorkspaceRefused,
     confined_directory,
     hold_directories,
+    overlap,
     verify_workspace,
 )
 
@@ -113,17 +114,6 @@ class Recording:
     final_digest: str
 
 
-def _overlap(ours: str, theirs: str) -> str | None:
-    """How a bystander's directory overlaps one of the root's, or `None` when disjoint."""
-    if theirs == ours:
-        return "is the root under cut's own directory"
-    if theirs.startswith(ours + os.sep):
-        return "lies inside the root under cut's directory"
-    if ours.startswith(theirs + os.sep):
-        return "lies around the root under cut's directory"
-    return None
-
-
 def _check_placement(workload: Workload) -> tuple[DirectoryIdentity, DirectoryIdentity]:
     """The identities of the root's two directories, once the workload is placed as
     confinement requires: the workspace is the one this process allocated, both
@@ -141,7 +131,7 @@ def _check_placement(workload: Workload) -> tuple[DirectoryIdentity, DirectoryId
     for bystander in workload.bystanders:
         for theirs in (bystander.project_root, bystander.metadata_root):
             for ours in (root.project_root, root.metadata_root):
-                fault = _overlap(os.path.realpath(ours), os.path.realpath(theirs))
+                fault = overlap(os.path.realpath(ours), os.path.realpath(theirs))
                 if fault is not None:
                     raise RecordingRefused(f"bystander directory {theirs} {fault} {ours}")
     return identities
@@ -182,6 +172,17 @@ def _the_acts_record(stream: Stream) -> tuple[str, str] | str:
             f"the act's prepared commit added {len(added[0])} transaction records, not one"
         )
     return next(iter(added[0].items()))
+
+
+def recorded_effects(stream: Stream, txid: str) -> tuple[Effect, ...]:
+    """The effects of transaction `txid`, in order, read from the backup of the `prepared`
+    commit that added its record. Raises `KeyError` when no such commit holds it."""
+    for event in stream.events:
+        if type(event) is Commit and event.label == "prepared":
+            spec = _transaction_records(stream.backups[event.backup_id]).get(txid)
+            if spec is not None:
+                return tuple(from_canonical_json(spec).effects)
+    raise KeyError(f"no prepared commit of the stream added a record of transaction {txid}")
 
 
 def record(
@@ -289,6 +290,11 @@ def record(
     hold_directories(
         workload.workspace,
         {root.project_root: identities[0], root.metadata_root: identities[1]},
+        bystanders=[
+            directory
+            for member in workload.bystanders
+            for directory in (member.project_root, member.metadata_root)
+        ],
     )
     return Recording(
         workload=workload,

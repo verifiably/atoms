@@ -3,9 +3,11 @@
 The one module of the subpackage that builds the audited facade and binds a volume, with
 an allowlist its caller supplies; nothing else belongs here.
 
-A known bound, deliberate: `inspect` projects the **last** `transaction_record` row only.
-Every synthetic scenario records exactly one transaction, so the last row is the
-transaction.
+`inspect` projects one transaction: the one its caller names, which a consumer sweep always
+does, since a consumer's seed can already hold settled transactions. Asked for none, it
+projects the **last** `transaction_record` row, which is the transaction for a synthetic
+scenario, whose store holds exactly one. Beside that it projects every record the store
+holds, each by its own fields.
 """
 
 from __future__ import annotations
@@ -87,10 +89,33 @@ def _chain_facts(backend, binding) -> dict:
     }
 
 
-def inspect(project_root: Path, metadata_root: Path, storage, allowlist) -> dict:
+def _record_projection(record, active_txid: str | None) -> tuple:
+    """One record by its own fields, and whether the store's active row names it. The
+    store-wide "some transaction is active" bit takes no part: a halted act stays active,
+    and would make every settled record beside it look changed."""
+    return (
+        record.state,
+        record.committed,
+        record.rollback_result,
+        record.halt_diagnostic,
+        record.journals,
+        active_txid == record.txid,
+    )
+
+
+def inspect(
+    project_root: Path, metadata_root: Path, storage, allowlist, txid: str | None = None
+) -> dict:
     """The canonical durable projection plus the facts the recovery model does not model, read through
     ONE fresh binding: the record's projection with its `halt_diagnostic`, the chain, the
     workspace slots, and the unindexed blobs.
+
+    `txid` names the transaction to project: `record` and `projection` are then that
+    transaction's, or `None` when the store holds no record of it, and the projection's
+    last field says whether the active row names it. With `txid=None` the last
+    `transaction_record` row is projected and the last field says whether any transaction
+    is active. `records` holds the projection of every record in the store, by txid, in
+    the shape `_record_projection` gives.
 
     One binding, not three: the project lock is exclusive, so a chain read taken under
     its own lock could not describe the same instant as the projection, and three lock
@@ -103,29 +128,30 @@ def inspect(project_root: Path, metadata_root: Path, storage, allowlist) -> dict
     with acquire_project_lock(backend, str(metadata_root)) as lock, bind_project_volume(
         str(project_root), lock, allowlist=allowlist, storage=storage
     ) as binding, open_store(binding) as store:
-        records = {txid: store.read_record(txid) for txid in txids}
+        records = {held: store.read_record(held) for held in txids}
         active = store.read_active()
         workspaces = store.list_workspaces()
         unindexed = store.list_unindexed_blobs()
         chain = _chain_facts(binding.backend, binding)
 
-    record = records[txids[-1]] if txids else None
-    projection = (
-        None
-        if record is None
-        else (
-            record.state,
-            record.committed,
-            record.rollback_result,
-            record.halt_diagnostic,
-            record.journals,
-            active is not None,
+    active_txid = None if active is None else active.txid
+    if txid is None:
+        record = records[txids[-1]] if txids else None
+        projection = (
+            None if record is None else (*_record_projection(record, None)[:5], active is not None)
         )
-    )
+    else:
+        record = records.get(txid)
+        projection = None if record is None else _record_projection(record, active_txid)
     return {
         "txid": None if record is None else record.txid,
         "record": record,
         "projection": projection,
+        "records": {
+            held: _record_projection(found, active_txid)
+            for held, found in records.items()
+            if found is not None
+        },
         "active": active is not None,
         "workspaces": workspaces,
         "unindexed_blobs": unindexed,

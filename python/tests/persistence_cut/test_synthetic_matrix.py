@@ -84,41 +84,26 @@ def test_an_absent_approved_directory_freezes_a_node_missing_halt(
     unchanged (`run_cell`'s own second-pass check).
     """
     import shutil
-    from functools import partial
 
     from atoms.core.assembly import AssemblyFindingKind, AssemblyHaltReason
-    from atoms.persistence_cut.judge import run_cell
     from atoms.persistence_cut.projection import inspect
     from atoms.persistence_cut.rebuild import discard_roots
     from atoms.persistence_cut.sweep import enumerate_cells
-    from tests.persistence_cut.synthetic import cell_roots, enter_lease
+    from tests.persistence_cut.synthetic import cell_roots
 
     def remove_approved_directory(project: Path) -> None:
-        # Raises FileNotFoundError on a cut that predates `d`; `run_cell` treats that as
+        # Raises FileNotFoundError on a cut that predates `d`; the sweeper treats that as
         # "this cell cannot carry the drift" and runs it undrifted.
         shutil.rmtree(project / "d")
 
     stream = cut_matrix.record("minimal-replace")
     cells, _ = enumerate_cells(stream)
-    enter = partial(
-        enter_lease,
-        storage=test_storage_profile,
-        monkeypatch=monkeypatch,
-        allowlist=cut_matrix.allowlist(),
-    )
 
     found = None
     for index, cell in enumerate(cells):
         slot = f"absent-{index}"
-        result = run_cell(
-            cell,
-            stream,
-            cell_roots(ext4_volume, slot),
-            test_storage_profile,
-            enter=enter,
-            allowlist=cut_matrix.allowlist(),
-            drift=remove_approved_directory,
-            retain=True,
+        result = cut_matrix.judge_cell(
+            cell, slot, drift=remove_approved_directory, retain=True
         )
         if result.counts["assembly_halted"]:
             found = (slot, result)
@@ -491,13 +476,11 @@ def test_same_inode_work_survivor_is_landed_not_blocker(
     halts `PLAN_PRECONDITION_CHANGED` at authorization.
     """
     import dataclasses
-    from functools import partial
 
     from atoms.core.recovery import RollbackResult, TransactionState
     from atoms.persistence_cut.cells import Cell, complete_named_cell
-    from atoms.persistence_cut.judge import occupied_slots, run_cell
+    from atoms.persistence_cut.judge import occupied_slots
     from atoms.persistence_cut.state import Skip, apply_survivors, durable_state
-    from tests.persistence_cut.synthetic import cell_roots, enter_lease
 
     stream = cut_matrix.record("minimal-mkdir")
     cut, remove_key = _mkdir_publication_cut(stream)
@@ -527,19 +510,7 @@ def test_same_inode_work_survivor_is_landed_not_blocker(
     cell = dataclasses.replace(cell, state=dataclasses.replace(cell.state, tree=tree))
 
     fired = _inject_one_identity(monkeypatch, "d")
-    result = run_cell(
-        cell,
-        stream,
-        cell_roots(ext4_volume, "same-inode-work-survivor"),
-        test_storage_profile,
-        enter=partial(
-            enter_lease,
-            storage=test_storage_profile,
-            monkeypatch=monkeypatch,
-            allowlist=cut_matrix.allowlist(),
-        ),
-        allowlist=cut_matrix.allowlist(),
-    )
+    result = cut_matrix.judge_cell(cell, "same-inode-work-survivor")
 
     assert fired["snapshot"] > 0, "the classification seam never saw the two directories"
     assert fired["step"] > 0, "the authorization seam never saw the two directories"

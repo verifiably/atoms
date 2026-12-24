@@ -2,27 +2,27 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from atoms.core.recovery import HaltPlan, TransactionState, apply_recovery_plan
+from atoms.chain.errors import ChainStateInvalid
+from atoms.coordinator import recover
+from atoms.core.errors import TransactionHalted
+from atoms.core.recovery import HaltPlan, RollbackResult, TransactionState, apply_recovery_plan
 from atoms.core.scratch import is_engine_reserved_leaf, is_scratch_leaf
 from atoms.fs.bootstrap import PROBE_DIRECTORY
 from atoms.persistence_cut.cells import Cell
 from atoms.persistence_cut.projection import inspect
-from atoms.persistence_cut.rebuild import (
-    create_roots,
-    discard_roots,
-    realign_durable_identities,
-    reconstruct,
-)
+from atoms.persistence_cut.rebuild import realign_durable_identities, reconstruct
 from atoms.persistence_cut.state import WorldTree
-from atoms.persistence_cut.stream import DB_FAMILY, Stream
+from atoms.persistence_cut.stream import DB_FAMILY
 from atoms.store.blobs import BLOBS_DIRECTORY
+from atoms.store.errors import MetadataStoreInvalid
 from atoms.store.workspace import STAGING_PARENT, WORK_PARENT
 
 LOCK_LEAF = "lock"  # `acquire_project_lock`'s metadata_root child (`fs/lock.py:217`)
@@ -140,6 +140,12 @@ class CellResult:
     the first bad cell: a single failing cell says almost nothing about whether the
     disagreement is systematic, and the parametrized sweep test asserts the aggregated
     tuples are empty, which is the same assertion with a far better failure message.
+
+    `observation` is what the hook returned on its first call. `unobserved` is set where
+    it returned nothing because it ended in a halt or an access refusal: the kind (`halt`
+    or `refusal`) and the reason, and `observation` then says nothing. `residue` lists,
+    as `(path, what differs)`, every path of the act that a state with the act undecided
+    left unlike the seed; it is only ever filled for a cell judged for an act.
     """
 
     agrees: bool
@@ -151,6 +157,9 @@ class CellResult:
     disagreement: str | None = None
     second_pass_violation: str | None = None
     side_assertion_failures: tuple[str, ...] = ()
+    observation: object = None
+    unobserved: tuple[str, str] | None = None
+    residue: tuple[tuple[str, str], ...] = ()
 
 
 def world_tree(project_root: str | Path, metadata_root: str | Path) -> WorldTree:
@@ -261,7 +270,102 @@ class Refused(Exception):
     refusal that NO inaccessible object in the reconstructed world explains is a
     side-assertion failure, not an accepted outcome: `run_cell` checks the explanation
     rather than trusting the exception type.
+
+    `run_cell` reads a refusal off whatever the hook raised (`hook_outcome`); this type is
+    what a caller that enters a lease itself raises for one.
     """
+
+
+OBSERVED = "observed"
+HALT = "halt"
+REFUSAL = "refusal"
+FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """How one call of the hook ended. `kind` is `observed` with the `value` it returned,
+    or `halt`, `refusal` or `failed` with the `reason` read off what it raised."""
+
+    kind: str
+    value: object = None
+    reason: str | None = None
+
+
+def hook_outcome(raised: BaseException) -> Outcome:
+    """What an exception out of the hook says, by its explicit cause chain.
+
+    The exception itself and then each `__cause__` are looked at in turn. The first that
+    is an engine halt (`TransactionHalted`) makes the call a halt; the first that is an
+    access refusal (`PermissionError`, an `OSError` with `EACCES` or `EPERM`,
+    `ChainStateInvalid`, `MetadataStoreInvalid`) makes it a refusal. The reason is that
+    exception's own text, so a consumer's wrapper around it does not change it. Anything
+    else is `failed`, with the outermost exception's text. An exception that was merely
+    being handled when another was raised (`__context__`) is not followed.
+    """
+    seen: set[int] = set()
+    link: BaseException | None = raised
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        text = f"{type(link).__name__}: {link}"
+        if isinstance(link, TransactionHalted):
+            return Outcome(HALT, reason=text)
+        if isinstance(link, (PermissionError, ChainStateInvalid, MetadataStoreInvalid)) or (
+            isinstance(link, OSError) and link.errno in {errno.EACCES, errno.EPERM}
+        ):
+            return Outcome(REFUSAL, reason=text)
+        link = link.__cause__
+    return Outcome(FAILED, reason=f"{type(raised).__name__}: {raised}")
+
+
+def _call(observe: Callable[[], object]) -> Outcome:
+    try:
+        return Outcome(OBSERVED, value=observe())
+    except Exception as raised:  # noqa: BLE001 - what the hook raised is the outcome being judged
+        return hook_outcome(raised)
+
+
+class RecoverySpy:
+    """Every classification that lease-entry recovery makes while this is installed.
+
+    Installed on `atoms.coordinator.recover.classify_recovery`, the name `recover.resolve`
+    calls once per resolution: the commit and execute routes hold their own bindings for
+    the originating command, and patching those would capture nothing of a recovery at
+    entry. `patcher` is anything with `setattr` and `undo`; undoing it removes the spy.
+    """
+
+    def __init__(self, patcher) -> None:
+        self._captured: list[tuple] = []
+        classify = recover.classify_recovery
+
+        def capture(snapshot):
+            plan = classify(snapshot)
+            self._captured.append((snapshot, plan))
+            return plan
+
+        patcher.setattr(recover, "classify_recovery", capture)
+
+    def drain(self) -> list[tuple]:
+        """The `(snapshot, plan)` of each classification since the last drain."""
+        captured, self._captured = self._captured, []
+        return captured
+
+
+@dataclass(frozen=True)
+class Act:
+    """What the judge is told of the act a recording holds.
+
+    `txid` is the transaction whose record is projected. `paths` are the paths its
+    effects name, as `project/...` keys of a world tree, and `seed` the seed world's
+    tree: together they are what the residue rule compares. `earlier_records` is the
+    projection of every record the seed already held, by txid, or `None` to leave them
+    uncompared.
+    """
+
+    txid: str
+    paths: tuple[str, ...]
+    seed: WorldTree
+    earlier_records: Mapping[str, tuple] | None = None
 
 
 def _engine_owned(rel: str) -> bool:
@@ -337,59 +441,104 @@ def external_differences(before: WorldTree, after: WorldTree) -> tuple[str, ...]
     return tuple(lost + created)
 
 
+def _residue(act: Act, world: WorldTree, record) -> tuple[tuple[str, str], ...]:
+    """Every path of the act that an undecided state left unlike the seed.
+
+    Compared: each path the act's effects name and, where one is a directory in either
+    world, everything beneath it, so a member left in a directory the act created is
+    found with the directory. Nothing is excused: the protocol's ordinary undo restores
+    each effect's preimage and removes its scratch, and what it preserves as another
+    writer's is settled `external_drift_preserved` and is residue at the preserved path.
+    """
+    seed, after = _normalized_tree(act.seed), _normalized_tree(world)
+    preserved = record is not None and record.rollback_result is RollbackResult.EXTERNAL_DRIFT_PRESERVED
+    found: list[tuple[str, str]] = []
+    for rel in sorted({*seed, *after}):
+        if not any(rel == path or rel.startswith(f"{path}/") for path in act.paths):
+            continue
+        if seed.get(rel) == after.get(rel):
+            continue
+        if rel not in seed:
+            what = "is left where the seed had nothing"
+        elif rel not in after:
+            what = "is gone where the seed had an entry"
+        else:
+            what = "differs from the seed's entry"
+        found.append((rel, f"{what}, preserved as external drift" if preserved else what))
+    if preserved and not found:
+        found.append(("", "the act settled external_drift_preserved with every effect path as the seed had it"))
+    return tuple(found)
+
+
 def run_cell(
     cell: Cell,
-    stream: Stream,
     roots: tuple[Path, Path],
     storage,
     *,
-    enter: Callable[[Path, Path, list[tuple]], str],
+    observe: Callable[[], object],
+    spy: RecoverySpy,
     allowlist,
-    drift: Callable[[Path], object] | None = None,
-    retain: bool = False,
+    act: Act | None = None,
+    after_rebuild: Callable[[Path, Path], object] | None = None,
 ) -> CellResult:
-    """Reconstruct one cell, recover it through the real composition path, and judge it
-    against the recovery model.
+    """Reconstruct one cell, recover it through the hook, and judge it against the
+    recovery model.
+
+    `roots` are two existing, empty directories, which stay the caller's: it made them
+    and it removes them, or rebuilds in them again. `observe` is the hook, already bound
+    to them: one whole fresh entry and read, recovery running at entry. `spy` is
+    installed by the caller and captures each classification the hook's recovery makes.
 
     The steps, in order:
 
-    1. reconstruct the cell's world into `roots`, which it creates, then realign
-       the durable approval-evidence identities onto it (`realign_durable_identities` --
-       without which every record-bearing cell halts on an artifact of reconstruction);
-    2. plant the scenario's external drift, if this family asked for it;
-    3. call `enter(project_root, metadata_root, captured)`, the recovery hook: one fresh
-       lease entry, recovery running at entry, which appends each classification's
-       `(snapshot, plan)` to `captured` and returns `"resolved"` or `"halted"`, or raises
-       `Refused`;
-    4. read the canonical durable projection, widened with `halt_diagnostic`;
+    1. reconstruct the cell's world into `roots`, then realign the durable
+       approval-evidence identities onto it (`realign_durable_identities` -- without
+       which every record-bearing cell halts on an artifact of reconstruction);
+    2. call `after_rebuild(project_root, metadata_root)`, if given: an external drift a
+       scenario plants, or a state a test forces;
+    3. call the hook. It returns an observation, or raises, and what it raised is read by
+       its cause chain (`hook_outcome`): an engine halt, an access refusal, or a failure
+       of the cell;
+    4. read the canonical durable projection, widened with `halt_diagnostic`: of the
+       act's own transaction when `act` is given, of the store's last row otherwise;
     5. compute the recovery model's own fixed point over the captured `(snapshot, plan)` and compare;
-    6. call the hook a **second** time and require the canonical projection and the world
-       digest to be unchanged -- canonical projection equality, never SQLite byte
-       equality (the specification: "not identical physical SQLite bytes");
+    6. call the hook a **second** time and require the outcome, the canonical projection
+       and the world digest to be unchanged -- canonical projection equality, never
+       SQLite byte equality (the specification: "not identical physical SQLite bytes");
     7. run the side assertions the recovery model does not model: the chain parses with its
        registration/settlement pairing intact, no generated scratch leaf survives a
        terminal state, the workspace slots are empty, and no unindexed blob remains.
 
     A cell with **no durable record** (a cut before the `prepared` commit) skips the recovery model
-    comparison -- there is nothing to classify -- and instead asserts the store is empty,
-    every external path survives untouched, and the engine's own scratch is reclaimed.
+    comparison -- there is nothing to classify -- and instead asserts that recovery
+    classified nothing, every external path survives untouched, and the engine's own
+    scratch is reclaimed.
+
+    A cell whose hook **halted** is not observed. A halt that arrived through the
+    classifier must agree with the recovery model's fixed point; one raised before
+    classification must have been frozen durably in the record.
 
     A cell whose reconstructed world denies the engine access to one of its own leaves
-    (`Refused`) asserts determinism only: the second pass must refuse identically and
+    (a **refusal**) asserts determinism only: the second pass must refuse identically and
     leave the world byte-identical, and an unexplained refusal is a side-assertion
     failure.
 
-    The reconstructed roots are removed on the way out unless `retain=True`, which a
-    caller that wants to inspect the finished world through the store itself (the
-    directed absent-directory test) passes.
+    A hook that raised anything else **fails** the cell: it is reported as a
+    side-assertion failure and nothing more is read from a world left in an unknown state.
+
+    With `act`, three rules more. Every record the seed held (`act.earlier_records`) must
+    project as it did in the seed, in every state whose store could be read, halted ones
+    included. And where the act is undecided after recovery -- no record of it, or rolled
+    back -- every path its effects name must be as the seed had it; each difference is
+    listed in `residue`. A halted state holds the act's record and is neither, so it takes
+    no residue check.
 
     `named_tuples`' cells arrive here too, from the other survivor vocabulary
-    (`apply_survivors` on a bare chosen key, rather than `enumerate_cells`' folded set).
+    (`apply_survivors` on a bare chosen key, rather than the enumeration's folded set).
     Nothing below reads `cell.survivors` -- a `Cell` is a `Cell` -- so both run
     identically; `complete_named_cell` is what makes the bare one physically runnable.
     """
     project_root, metadata_root = roots
-    create_roots(project_root, metadata_root)
     reconstruct(cell.state, project_root, metadata_root)
     counts = {
         "realigned_identities": realign_durable_identities(project_root, metadata_root),
@@ -398,6 +547,7 @@ def run_cell(
         "plan_halted": 0,
         "assembly_halted": 0,
         "refused": 0,
+        "failed": 0,
         "no_record": 0,
         "settled": 0,
         "drifted": 0,
@@ -405,34 +555,35 @@ def run_cell(
     }
 
     reconstructed = world_tree(project_root, metadata_root)
-    if drift is not None:
-        # A cut early enough to predate the drift target's own directory cannot be
-        # drifted at all -- `_drift_delete_target` writes into `d/`, which several cells
-        # legitimately do not have. That is a property of the cell, not a failure: the
-        # drift family's obligation ("the external blocker survives recovery") is over
-        # the cells that could carry a blocker, counted in `drift_preserved`. Only the
-        # missing-target errnos are absorbed; any other failure inside a drift callable
-        # is a bug in the callable and propagates.
-        try:
-            drift(Path(project_root))
-        except (FileNotFoundError, NotADirectoryError):
-            counts["drifted"] = 0
-        else:
-            counts["drifted"] = 1
+    if after_rebuild is not None:
+        after_rebuild(project_root, metadata_root)
     before = world_tree(project_root, metadata_root)
     drift_footprint = tuple(
         rel for rel, value in before.items() if reconstructed.get(rel) != value
     )
+    counts["drifted"] = int(bool(drift_footprint))
     inaccessible = inaccessible_paths(before)
 
     failures: list[str] = []
-    captured: list[tuple] = []
-    refusal: str | None = None
-    halted = False
-    try:
-        halted = enter(project_root, metadata_root, captured) == "halted"
-    except Refused as refused:
-        refusal = str(refused)
+    spy.drain()
+    first = _call(observe)
+    captured = spy.drain()
+    if first.kind == FAILED:
+        counts["failed"] = 1
+        return CellResult(
+            agrees=True,
+            halted=False,
+            projection=None,
+            model_projection=None,
+            world=world_tree(project_root, metadata_root),
+            counts=counts,
+            side_assertion_failures=(
+                f"the hook raised {first.reason}, which is neither a halt nor an access refusal",
+            ),
+        )
+    refusal = first.reason if first.kind == REFUSAL else None
+    halted = first.kind == HALT
+    if refusal is not None:
         counts["refused"] = 1
         if not inaccessible:
             failures.append(f"unexplained refusal with every mode accessible: {refusal}")
@@ -450,18 +601,15 @@ def run_cell(
     digest = world_digest(project_root, metadata_root)
 
     if refusal is not None:
-        second = None
-        try:
-            enter(project_root, metadata_root, [])
-        except Refused as again:
-            second = str(again)
+        second = _call(observe)
         violation = (
             None
-            if second == refusal and world_digest(project_root, metadata_root) == digest
-            else f"first pass refused {refusal!r}; second pass gave {second!r}"
+            if second.kind == REFUSAL
+            and second.reason == refusal
+            and world_digest(project_root, metadata_root) == digest
+            else f"first pass refused {refusal!r}; second pass gave "
+            f"{second.reason if second.kind != OBSERVED else second.kind!r}"
         )
-        if not retain:
-            discard_roots(project_root, metadata_root)
         return CellResult(
             agrees=True,
             halted=False,
@@ -471,14 +619,18 @@ def run_cell(
             counts=counts,
             second_pass_violation=violation,
             side_assertion_failures=tuple(failures),
+            unobserved=(REFUSAL, refusal),
         )
 
     # `recover.resolve` classifies exactly once per resolution (`recover.py:712`), so a
-    # second capture would mean the lease resolved twice inside one entry -- the spy is
+    # second capture would mean a lease resolved twice inside one entry -- the spy is
     # the only place that could ever notice.
-    assert len(captured) <= 1, f"classify_recovery ran {len(captured)} times in one entry"
+    if len(captured) > 1:
+        failures.append(f"classify_recovery ran {len(captured)} times in one entry")
 
-    facts = inspect(project_root, metadata_root, storage, allowlist)
+    facts = inspect(
+        project_root, metadata_root, storage, allowlist, None if act is None else act.txid
+    )
     projection = facts["projection"]
     fixed_point = model_projection(*captured[0]) if captured else None
     disagreement: str | None = None
@@ -574,24 +726,50 @@ def run_cell(
     if facts["unindexed_blobs"]:
         failures.append(f"unindexed blobs survived reclamation: {facts['unindexed_blobs']}")
 
+    # --- what an act owes beyond its own record ------------------------------------------
+    earlier = None if act is None else act.earlier_records
+    if earlier is not None:
+        failures.extend(_earlier_record_changes(earlier, facts["records"]))
+    residue: tuple[tuple[str, str], ...] = ()
+    if act is not None and not halted and (
+        record is None or record.state is TransactionState.ROLLED_BACK
+    ):
+        residue = _residue(act, world, record)
+
     # --- the mandatory second pass --------------------------------------
     violation: str | None = None
-    try:
-        enter(project_root, metadata_root, [])
-    except Refused as refused:
-        violation = f"the second pass refused where the first resolved: {refused}"
+    second = _call(observe)
+    if second.kind != first.kind:
+        violation = (
+            f"the second pass ended {second.kind} ({second.reason}) where the first ended "
+            f"{first.kind}"
+            if second.kind != OBSERVED
+            else f"the second pass observed {second.value!r} where the first ended {first.kind}"
+        )
+    elif halted and second.reason != first.reason:
+        violation = f"the second pass halted on {second.reason!r} where the first halted on {first.reason!r}"
+    elif not halted and second.value != first.value:
+        violation = (
+            f"the second pass observed {second.value!r} where the first observed {first.value!r}"
+        )
     if violation is None:
-        again = inspect(project_root, metadata_root, storage, allowlist)
+        again = inspect(
+            project_root, metadata_root, storage, allowlist, None if act is None else act.txid
+        )
         if again["projection"] != projection:
             violation = (
                 f"the second pass moved the projection: {projection!r} -> "
                 f"{again['projection']!r}"
             )
+        elif earlier is not None and (
+            moved := sorted(
+                txid for txid in earlier if again["records"].get(txid) != facts["records"].get(txid)
+            )
+        ):
+            violation = f"the second pass moved the seed's records {moved}"
         elif world_digest(project_root, metadata_root) != digest:
             violation = "the second pass moved the world"
 
-    if not retain:
-        discard_roots(project_root, metadata_root)
     return CellResult(
         agrees=disagreement is None,
         halted=halted,
@@ -602,4 +780,17 @@ def run_cell(
         disagreement=disagreement,
         second_pass_violation=violation,
         side_assertion_failures=tuple(failures),
+        observation=None if halted else first.value,
+        unobserved=(HALT, first.reason or "") if halted else None,
+        residue=residue,
     )
+
+
+def _earlier_record_changes(earlier: Mapping[str, tuple], records: Mapping[str, tuple]) -> list[str]:
+    """Each record the seed held whose projection is not the seed's any more."""
+    return [
+        f"the seed's record {txid} projects {records.get(txid)!r} after recovery, not {held!r} "
+        "as in the seed"
+        for txid, held in sorted(earlier.items())
+        if records.get(txid) != held
+    ]

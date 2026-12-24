@@ -238,6 +238,18 @@ def create_roots(*roots: Path) -> None:
         root.mkdir()
 
 
+def _open_up(root: Path) -> None:
+    """Give the owner back the access a removal needs on `root` and every directory under
+    it. A durable mode can deny the walk `rmtree` makes: a `set_mode` change to `0` is
+    representable, and a survivor subset can leave a directory at it."""
+    with contextlib.suppress(OSError):
+        os.chmod(root, 0o700)
+    for parent, directories, _files in os.walk(root):
+        for name in directories:
+            with contextlib.suppress(OSError):
+                os.chmod(os.path.join(parent, name), 0o700)
+
+
 def discard_roots(*roots: Path) -> None:
     """Remove a finished cell's reconstructed trees.
 
@@ -246,17 +258,42 @@ def discard_roots(*roots: Path) -> None:
     sweep asserts on is already in memory by the time this runs: the projections, the
     `world` tree, and the digests.
 
-    A durable mode can still deny the walk `rmtree` needs -- rarer since the specification
-    creation-mode ruling, but a `set_mode` change to `0` is still representable -- so a
-    permission failure retries once with every directory opened up. Cleanup never fails
+    A permission failure retries once with every directory opened up. Cleanup never fails
     a cell: the assertions are complete before it is called.
     """
     for root in roots:
         try:
             shutil.rmtree(root)
         except PermissionError:
-            for parent, directories, _files in os.walk(root):
-                for name in directories:
-                    with contextlib.suppress(OSError):
-                        os.chmod(os.path.join(parent, name), 0o700)
+            _open_up(root)
             shutil.rmtree(root, ignore_errors=True)
+
+
+def remove_tree(directory: Path) -> None:
+    """Remove `directory` and everything under it, or raise with part of it left.
+
+    For a directory the caller has verified it may remove: nothing is checked here. A
+    symbolic link is never followed, at the top or beneath it. Unlike `discard_roots` a
+    failure is an error, because the caller is about to rebuild at this path.
+    """
+    try:
+        shutil.rmtree(directory)
+    except PermissionError:
+        _open_up(directory)
+        shutil.rmtree(directory)
+
+
+def make_directory(directory: Path, mode: int) -> None:
+    """Create the one directory `directory`, which must not exist, at exactly `mode`."""
+    os.mkdir(directory, 0o700)
+    os.chmod(directory, mode)
+
+
+def remove_file(path: Path) -> None:
+    """Remove the one file `path`, which the caller has verified it may remove."""
+    os.unlink(path)
+
+
+def remove_empty_directory(directory: Path) -> None:
+    """Remove `directory`, which must be empty."""
+    os.rmdir(directory)
