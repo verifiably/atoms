@@ -41,7 +41,9 @@ and `host-budget run`); never call `pytest`, `ruff`, or `pyright` directly.
 
 - `src/atoms/` — PEP 420 native namespace (`core`, `fs`, `store`, `chain`, `coordinator`,
   `persistence_cut`). `store` uses SQLite 3 WAL (`SCHEMA_VERSION = 4`);
-  `coordinator/commands.py` is the public surface.
+  `coordinator/commands.py` is the public surface. `persistence_cut` is the test harness a
+  consumer sweeps its own write act with, usage in
+  [../docs/development.md](../docs/development.md#consumer-path-persistence-cuts).
 - `tests/` — pytest suite (`chain/`, `coordinator/`, `core/`, `persistence_cut/`, `store/`,
   `fixtures/`, plus top-level architecture, conformance, and crash-model suites).
 - `tools/` — `certify/` (QEMU power-cut harness) and `check_doc_links.py`.
@@ -68,7 +70,8 @@ and `host-budget run`); never call `pytest`, `ruff`, or `pyright` directly.
   `tests/coordinator/test_coordinator_architecture.py`,
   `tests/persistence_cut/test_architecture.py`).
 - **Explicit public surface.** `atoms.coordinator.commands.__all__` is pinned by
-  `tests/test_packaging.py`; update both deliberately when changing public commands.
+  `tests/test_packaging.py`, as is `atoms.persistence_cut.__all__`; update a surface and its
+  pin deliberately together.
 - **Pytest verbosity and xdist isolation.** `pyproject.toml` already sets `addopts = "-q"`
   (never pass another `-q`, which hides the summary line `tools/tt` parses). Suites run
   under xdist (`-n auto --dist worksteal`), so tests must not depend on process or order.

@@ -733,8 +733,8 @@ def cut_matrix(ext4_volume, test_storage_profile, monkeypatch):
 
     Deliberately NOT built on `persistence_recording`: that fixture records through
     `coordinator_on`, whose project root is one shared directory, and every scenario's
-    `seed_world` builds the same paths -- so a test sweeping two scenarios (Task 7's
-    four compound ones, Task 8's two directions) would fail seeding the second. The
+    `seed_world` builds the same paths -- so a test sweeping two scenarios (the
+    compound ones, the two named-tuple directions) would fail seeding the second. The
     `Sweeper` mints a fresh project root per recording on the same ext4 volume instead.
     """
     from tests.persistence_cut.synthetic import Sweeper

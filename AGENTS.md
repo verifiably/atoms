@@ -65,7 +65,8 @@ On a fresh clone, `git config core.hooksPath .githooks`.
 
 ## Layout
 
-- `python/src/atoms/` — `core`, `fs`, `store`, `chain`, `coordinator`, `persistence_cut`;
+- `python/src/atoms/` — `core`, `fs`, `store`, `chain`, `coordinator`, `persistence_cut`
+  (a test harness above every other layer, which none of them imports);
   `python/tests/` — the suites; `python/tools/` — `certify` and `check_doc_links.py`.
 - `docs/` — public reference documentation: `records.md` (data model), `protocol.md`
   (protocol), `durability.md` (standard), and `development.md` (guide).

@@ -108,7 +108,8 @@ returns the bytes a registered path held before a settled transaction.
   backend, volume binding, project approval), `atoms.store` (the SQLite-in-WAL
   metadata store), `atoms.chain` (the tamper-evident project-local history),
   `atoms.coordinator` (lease, admission, preparation, executors, and the public
-  `commands`), and `python/tools/certify` (the QEMU crash-certification harness).
+  `commands`), `atoms.persistence_cut` (a test harness, inert unless imported, that sweeps
+  a consumer's write act through modelled crash states), and `python/tools/certify` (the QEMU crash-certification harness).
 - `docs/` — the public reference documentation (`records.md`, `protocol.md`,
   `durability.md`, `development.md`).
 
@@ -121,7 +122,8 @@ returns the bytes a registered path held before a settled transaction.
 - [Durability and Crash-Certification Standard](docs/durability.md) — the eight
   filesystem capabilities, volume allowlist, SQLite-WAL probe, and QEMU power-cut matrix.
 - [Development and Verification Guide](docs/development.md) — setup, test execution
-  policy, test volume configuration, hosted CI, and recertification workflow.
+  policy, test volume configuration, consumer-path persistence cuts, hosted CI, and
+  recertification workflow.
 
 ## License
 
