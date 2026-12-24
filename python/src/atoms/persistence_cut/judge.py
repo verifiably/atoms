@@ -131,7 +131,7 @@ class CellResult:
     `agrees` is the recovery model comparison's answer, and is `True` when the comparison did not
     apply (no durable record, or a refusal that never reached the classifier) -- read
     `counts["classified"]` to tell "agreed" from "not compared". `halted` is true when
-    recovery at the lease entry raised `TransactionHalted`, whatever the hook made of it, which is *not* a disagreement: the specification "cells where the recovery model halts assert the halt agrees and is preserved".
+    recovery at the lease entry halted, whatever the hook made of it, which is *not* a disagreement: the specification "cells where the recovery model halts assert the halt agrees and is preserved".
 
     `projection`/`model_projection` are the durable and reduced projections (the specification
     widened shape: state, commit decision, rollback result, halt diagnostic, journals,
@@ -330,21 +330,31 @@ def _call(observe: Callable[[], object]) -> Outcome:
         return hook_outcome(raised)
 
 
+def _hidden_halt(outcome: Outcome, record: StoredRecord | None) -> Outcome | None:
+    """The halt a hook ended over without raising it, as an honest hook would have ended,
+    or `None` where `record` holds none.
+
+    A halt ends the entry: nothing of the root may be read past it. It is read here from
+    where recovery froze it, the root's own record, so a halt the hook met in another root
+    and handled is not taken for this one's, and one met in another process is not missed.
+    """
+    if outcome.kind not in (OBSERVED, REFUSAL) or record is None:
+        return None
+    frozen = record.halt_diagnostic if record.halt_diagnostic is not None else record.assembly_halt
+    return None if frozen is None else hook_outcome(TransactionHalted(frozen))
+
+
 class RecoverySpy:
-    """Every classification that lease-entry recovery makes, and every halt it raises,
-    while this is installed.
+    """Every classification that lease-entry recovery makes while this is installed.
 
     Installed on `atoms.coordinator.recover.classify_recovery`, the name `recover.resolve`
-    calls once per resolution, and on `recover.TransactionHalted`, the name it raises every
-    halt by, before classification or after it: the commit and execute routes hold their
-    own bindings for the originating command, and patching those would capture nothing of a
-    recovery at entry. `patcher` is anything with `setattr` and `undo`; undoing it removes
-    the spy.
+    calls once per resolution: the commit and execute routes hold their own bindings for
+    the originating command, and patching those would capture nothing of a recovery at
+    entry. `patcher` is anything with `setattr` and `undo`; undoing it removes the spy.
     """
 
     def __init__(self, patcher) -> None:
         self._captured: list[tuple] = []
-        self._halts: list[TransactionHalted] = []
         classify = recover.classify_recovery
 
         def capture(snapshot):
@@ -352,40 +362,12 @@ class RecoverySpy:
             self._captured.append((snapshot, plan))
             return plan
 
-        def halted(diagnostic):
-            halt = TransactionHalted(diagnostic)
-            self._halts.append(halt)
-            return halt
-
         patcher.setattr(recover, "classify_recovery", capture)
-        patcher.setattr(recover, "TransactionHalted", halted)
 
     def drain(self) -> list[tuple]:
         """The `(snapshot, plan)` of each classification since the last drain."""
         captured, self._captured = self._captured, []
         return captured
-
-    def drain_halts(self) -> list[TransactionHalted]:
-        """Each halt recovery raised since the last drain."""
-        halts, self._halts = self._halts, []
-        return halts
-
-
-def _call_under(spy: RecoverySpy, observe: Callable[[], object]) -> tuple[Outcome, str | None]:
-    """How one call of the hook ended, and what it hid if recovery halted under it.
-
-    A halt ends the entry: nothing of the root may be read past it. So a hook that
-    returned a value, or raised an access refusal, over a halt recovery raised has
-    observed nothing. The outcome is then the halt itself, as an honest hook would have
-    ended, and the second value says what the hook gave instead.
-    """
-    spy.drain_halts()
-    outcome = _call(observe)
-    halts = spy.drain_halts()
-    if not halts or outcome.kind in (HALT, FAILED):
-        return outcome, None
-    gave = f"returned {outcome.value!r}" if outcome.kind == OBSERVED else f"raised the refusal {outcome.reason}"
-    return hook_outcome(halts[0]), f"recovery halted and the hook {gave}: {halts[0]}"
 
 
 @dataclass(frozen=True)
@@ -553,9 +535,9 @@ def run_cell(
 
     A cell whose hook **halted** is not observed. A halt that arrived through the
     classifier must agree with the recovery model's fixed point; one raised before
-    classification must have been frozen durably in the record. The halt is read from
-    recovery, not only from the hook: a hook that returns a value or raises a refusal over
-    one is judged as halted, and hiding it is a side-assertion failure.
+    classification must have been frozen durably in the record. The halt is read from the
+    record too, not only from the hook: a hook that returned a value or raised a refusal
+    over one is judged as halted, and hiding it is a side-assertion failure.
 
     A cell whose reconstructed world denies the engine access to one of its own leaves
     (a **refusal**) asserts determinism only: the second pass must refuse identically and
@@ -605,7 +587,7 @@ def run_cell(
 
     failures: list[str] = []
     spy.drain()
-    first, hidden = _call_under(spy, observe)
+    first = _call(observe)
     captured = spy.drain()
     if first.kind == FAILED:
         counts["failed"] = 1
@@ -620,10 +602,27 @@ def run_cell(
                 f"the hook raised {first.reason}, which is neither a halt nor an access refusal",
             ),
         )
+    world = world_tree(project_root, metadata_root)
+    digest = world_digest(project_root, metadata_root)
+    txid = None if act is None else act.txid
+    facts: dict | None = None
+    try:
+        facts = inspect(project_root, metadata_root, storage, allowlist, txid)
+    except Exception:
+        # A world that refused the hook may refuse this read as well: no halt can then be
+        # told from it, and the refusal is judged as one.
+        if first.kind != REFUSAL:
+            raise
+    if first.kind == REFUSAL:
+        # The hook may have been refused before it made the lock file this read makes.
+        digest = world_digest(project_root, metadata_root)
+    hidden = None if facts is None else _hidden_halt(first, facts["record"])
+    judged = first if hidden is None else hidden
     if hidden is not None:
-        failures.append(hidden)
-    refusal = first.reason if first.kind == REFUSAL else None
-    halted = first.kind == HALT
+        gave = f"returned {first.value!r}" if first.kind == OBSERVED else f"raised the refusal {first.reason}"
+        failures.append(f"recovery halted and the hook {gave}: {hidden.reason}")
+    refusal = judged.reason if judged.kind == REFUSAL else None
+    halted = judged.kind == HALT
     if refusal is not None:
         counts["refused"] = 1
         if not inaccessible:
@@ -638,11 +637,8 @@ def run_cell(
     counts["assembly_halted"] = int(halted and not captured)
     counts["classified"] = len(captured)
 
-    world = world_tree(project_root, metadata_root)
-    digest = world_digest(project_root, metadata_root)
-
     if refusal is not None:
-        second, _hidden = _call_under(spy, observe)
+        second = _call(observe)
         violation = (
             None
             if second.kind == REFUSAL
@@ -669,9 +665,7 @@ def run_cell(
     if len(captured) > 1:
         failures.append(f"classify_recovery ran {len(captured)} times in one entry")
 
-    facts = inspect(
-        project_root, metadata_root, storage, allowlist, None if act is None else act.txid
-    )
+    assert facts is not None  # only a refusal goes unread, and it has returned
     projection = facts["projection"]
     fixed_point = model_projection(*captured[0]) if captured else None
     disagreement: str | None = None
@@ -779,9 +773,7 @@ def run_cell(
 
     # --- the mandatory second pass --------------------------------------
     violation: str | None = None
-    second, hidden_again = _call_under(spy, observe)
-    if hidden is None and hidden_again is not None:
-        failures.append(f"on the second entry, {hidden_again}")
+    second = _call(observe)
     if second.kind != first.kind:
         violation = (
             f"the second pass ended {second.kind} ({second.reason}) where the first ended "
@@ -789,16 +781,14 @@ def run_cell(
             if second.kind != OBSERVED
             else f"the second pass observed {second.value!r} where the first ended {first.kind}"
         )
-    elif halted and second.reason != first.reason:
+    elif first.kind == HALT and second.reason != first.reason:
         violation = f"the second pass halted on {second.reason!r} where the first halted on {first.reason!r}"
-    elif not halted and second.value != first.value:
+    elif first.kind == OBSERVED and second.value != first.value:
         violation = (
             f"the second pass observed {second.value!r} where the first observed {first.value!r}"
         )
     if violation is None:
-        again = inspect(
-            project_root, metadata_root, storage, allowlist, None if act is None else act.txid
-        )
+        again = inspect(project_root, metadata_root, storage, allowlist, txid)
         if again["projection"] != projection:
             violation = (
                 f"the second pass moved the projection: {projection!r} -> "
@@ -824,7 +814,7 @@ def run_cell(
         second_pass_violation=violation,
         side_assertion_failures=tuple(failures),
         observation=None if halted else first.value,
-        unobserved=(HALT, first.reason or "") if halted else None,
+        unobserved=(HALT, judged.reason or "") if halted else None,
         residue=residue,
         record=record,
     )

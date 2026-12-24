@@ -39,6 +39,8 @@ from atoms.persistence_cut.workload import (
 from atoms.persistence_cut.workspace import (
     FreshDirectory,
     Workspace,
+    check_held_roots,
+    let_go,
     recreate_directories,
     remove_fresh_directories,
     take_fresh_directories,
@@ -139,15 +141,28 @@ class _Fresh:
     removed once the cell is judged, provided they are still the directories written."""
 
     give: Callable[[], CutRoot]
+    workspace: Workspace | None
     taken: dict[CutRoot, tuple[FreshDirectory, ...]] = field(default_factory=dict)
 
     def prepare(self) -> CutRoot:
         root = self.give()
+        self._check(root)
         self.taken[root] = take_fresh_directories((root.project_root, root.metadata_root))
         return root
 
     def release(self, root: CutRoot) -> None:
-        remove_fresh_directories(self.taken.pop(root))
+        taken = self.taken.pop(root)
+        try:
+            self._check(root)
+        except BaseException:
+            let_go(taken)
+            raise
+        remove_fresh_directories(taken)
+
+    def _check(self, root: CutRoot) -> None:
+        """What the recording's workspace holds is all in place, and none of it here."""
+        if self.workspace is not None:
+            check_held_roots(self.workspace, rebuilt=(root.project_root, root.metadata_root))
 
 
 def in_place_roots(recording: Recording) -> CellRoots:
@@ -155,11 +170,14 @@ def in_place_roots(recording: Recording) -> CellRoots:
     return _InPlace(recording.workload.workspace, recording.workload.root)
 
 
-def fresh_roots(give: Callable[[], CutRoot]) -> CellRoots:
+def fresh_roots(give: Callable[[], CutRoot], *, workspace: Workspace | None = None) -> CellRoots:
     """The roots of a sweep that rebuilds each cell where `give` says. Each directory it
     names must be absent or empty; `prepare` raises `WorkspaceRefused` otherwise. `release`
-    raises it, and removes nothing, when either is no longer the directory rebuilt in."""
-    return _Fresh(give)
+    raises it, and removes nothing, when either is no longer the directory rebuilt in.
+
+    With the `workspace` of the recording swept, both also run `check_held_roots` on it, so
+    that no root or bystander it holds is removed with a rebuild it was moved into."""
+    return _Fresh(give, workspace)
 
 
 # --- the report -------------------------------------------------------------------------------
@@ -706,11 +724,13 @@ def sweep(
     production profile and the production allowlist.
 
     `roots=None` rebuilds each state in place, at the recorded root's own paths, inside
-    the recording's workspace. Before every rebuild the workspace, both directories of
-    the root and every bystander are checked against what the harness holds, and a failed
+    the recording's workspace. Before every rebuild the workspace and every root and
+    bystander recorded in it are checked against what the harness holds, and a failed
     check raises `WorkspaceRefused` before anything is removed or written. Otherwise
-    `roots()` gives fresh roots for each state; each directory it names must be absent or
-    empty, and `WorkspaceRefused` is raised when one is neither.
+    `roots()` gives fresh roots for each state. Each directory it names must be absent or
+    empty, and is removed once the state is judged. `WorkspaceRefused` is raised, and
+    nothing removed, when one is neither, when after the hook one is no longer the directory
+    rebuilt in, or when those checks of the workspace fail.
 
     Before any recovery the recording is checked against the live worlds it recorded
     (`check_recording`); `RecordingRefused` is raised when the seed or the final world
@@ -727,7 +747,9 @@ def sweep(
     The report's verdict is `zero-violation`, `inconclusive` or `violation`
     (`SweepReport.verdict`); only the first certifies the consumer's assertion.
     """
-    cell_roots = in_place_roots(recording) if roots is None else fresh_roots(roots)
+    cell_roots = in_place_roots(recording) if roots is None else fresh_roots(
+        roots, workspace=recording.workload.workspace
+    )
     earlier = check_recording(recording, cell_roots, storage=storage, allowlist=allowlist)
     cells, accounting = enumerate_cells(recording, policy=policy)
     report = sweep_cells(

@@ -613,9 +613,33 @@ def test_a_reader_that_answers_over_a_halt_only_on_its_second_entry_is_a_violati
     report = swept_cells(recording, (cell,), observe=second_only, after_rebuild=corrupt)
 
     assert len(entries) == 2 and report.halted_cells == 1
-    assert report.second_pass_violations == ()
-    assert ["on the second entry, recovery halted" in failure for failure in report.side_assertion_failures] == [True]
+    assert len(report.second_pass_violations) == 1
+    assert "the second pass observed None where the first ended halt" in report.second_pass_violations[0]
     assert report.verdict == "violation"
+
+
+def test_a_halt_of_another_root_the_reader_enters_is_not_this_ones(volume):
+    """The reader also enters a root that halted long ago, handles that, and reads the root
+    under cut honestly: nothing of the root under cut halted."""
+    (volume / "neighbour").mkdir()
+    neighbour = recorded(volume / "neighbour")
+    cell, corrupt = _halting_cell(neighbour)
+    assert swept_cells(neighbour, (cell,), after_rebuild=corrupt).verdict == "inconclusive"
+    met: list[None] = []
+
+    def tolerant(root: CutRoot) -> str | None:
+        try:
+            publisher.read_pointer(neighbour.workload.root)
+        except TransactionHalted:
+            met.append(None)
+        return publisher.read_pointer(root)
+
+    recording = recorded(volume)
+    report = swept_cells(recording, cells_at(recording, "file-1-started"), observe=tolerant)
+
+    assert len(met) == 2 * report.cells > 0
+    assert (report.halted_cells, report.side_assertion_failures) == (0, ())
+    assert report.verdict == "zero-violation"
 
 
 def _replace_the_work_directory(project_root: Path, metadata_root: Path) -> None:

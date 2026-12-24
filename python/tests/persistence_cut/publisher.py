@@ -25,6 +25,7 @@ import hashlib
 import secrets
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -124,14 +125,19 @@ def _enter_lease(backend: Backend, root: CutRoot) -> None:
 
 
 def build_seed(workspace: Workspace, *, variant: Variant) -> tuple[CutRoot, CutRoot]:
-    """Seed the root under cut and its bystander inside `workspace`; returns both.
+    """Seed the root under cut and its bystander inside `workspace`; returns both."""
+    return build_seed_in(workspace.path, variant=variant)
+
+
+def build_seed_in(directory: Path, *, variant: Variant) -> tuple[CutRoot, CutRoot]:
+    """Seed the root under cut and its bystander inside `directory`; returns both.
 
     The root under cut holds one earlier settled transaction, which publishes a file and,
     in the known-halts variant only, the pointer the act will replace.
     """
     backend = select_backend()
-    root = CutRoot(workspace.path / "root", workspace.path / "root-metadata")
-    bystander = CutRoot(workspace.path / "bystander", workspace.path / "bystander-metadata")
+    root = CutRoot(directory / "root", directory / "root-metadata")
+    bystander = CutRoot(directory / "bystander", directory / "bystander-metadata")
     mode = FILE_MODE[variant]
     with _on_the_test_volume(root):
         for member in (root, bystander):

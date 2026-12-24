@@ -24,7 +24,7 @@ from atoms.persistence_cut import (
 from atoms.persistence_cut import rebuild as rebuild_module
 from atoms.persistence_cut.judge import world_digest
 from atoms.persistence_cut.sweep import fresh_roots
-from atoms.persistence_cut.workspace import MARKER_NAME
+from atoms.persistence_cut.workspace import MARKER_NAME, Workspace
 from tests.persistence_cut import publisher
 from tests.persistence_cut.test_sweep import FILES, NEXT, cells_at, recorded, swept, swept_cells
 
@@ -431,6 +431,41 @@ def test_a_fresh_root_replaced_by_the_reader_is_refused_and_nothing_is_removed(
         kept = sentinel if sentinel.exists() else fresh / sentinel.parent.name / sentinel.name
         assert kept.read_bytes() == SENTINEL
     assert any(aside.iterdir()), "the directories the harness made were removed after the refusal"
+    if replaced == "metadata_root":
+        # Both are checked before either is removed.
+        assert any(given.project_root.iterdir()), "the other directory was removed all the same"
+
+
+@pytest.mark.parametrize("which", ["project_root", "metadata_root"])
+@pytest.mark.parametrize("remade", [False, True], ids=["gone", "remade"])
+def test_a_bystander_moved_into_a_fresh_root_is_not_removed_with_it(ext4_volume, which, remade):
+    recording = recorded(ext4_volume)
+    bystander = recording.workload.bystanders[0].project_root
+    _sentinel(bystander)
+    given = CutRoot(ext4_volume / "fresh-project", ext4_volume / "fresh-metadata")
+    inside = getattr(given, which) / "bystander"
+
+    def moving(root: CutRoot) -> None:
+        if not inside.exists():
+            os.rename(bystander, inside)
+            if remade:
+                bystander.mkdir()
+
+    with pytest.raises(WorkspaceRefused, match="bystander"):
+        swept(recording, observe=moving, roots=lambda: given)
+
+    assert (inside / "sentinel").read_bytes() == SENTINEL
+
+
+def test_fresh_roots_inside_a_bystander_are_refused_before_they_are_made(ext4_volume):
+    recording = recorded(ext4_volume)
+    bystander = recording.workload.bystanders[0].project_root
+    given = CutRoot(bystander / "fresh-project", ext4_volume / "fresh-metadata")
+
+    with pytest.raises(WorkspaceRefused, match="lies around"):
+        swept(recording, roots=lambda: given)
+
+    assert not given.project_root.exists() and not given.metadata_root.exists()
 
 
 def test_fresh_roots_that_deny_their_own_removal_are_removed(ext4_volume):
@@ -455,6 +490,68 @@ def test_fresh_roots_that_deny_their_own_removal_are_removed(ext4_volume):
     assert stat.S_IMODE(outside.stat().st_mode) == 0o555
     assert sentinel.read_bytes() == SENTINEL
     assert len(os.listdir("/proc/self/fd")) == descriptors
+
+
+def _recorded_in(workspace: Workspace, root: CutRoot, bystander: CutRoot) -> Recording:
+    def act(backend):
+        return publisher.publish(backend, root, bystander, FILES, NEXT, variant="clean")
+
+    workload = Workload("one-of-two", workspace, root, (bystander,), act)
+    return record(workload, backend=select_backend(), patcher=pytest.MonkeyPatch())
+
+
+@pytest.mark.parametrize("recorded_first", [False, True], ids=["in-turn", "both-first"])
+def test_two_roots_of_one_workspace_are_each_cut_with_the_other_a_bystander(ext4_volume, recorded_first):
+    """The harness's own rebuild of a root is not a replacement of the bystander it is to
+    the other recording."""
+    workspace = allocate_workspace(ext4_volume)
+    one, other = publisher.build_seed(workspace, variant="clean")
+    descriptors = len(os.listdir("/proc/self/fd"))
+
+    first = _recorded_in(workspace, one, other)
+    if not recorded_first:
+        assert swept(first).verdict == "zero-violation"
+    second = _recorded_in(workspace, other, one)
+    assert [swept(recording).verdict for recording in (first, second, first)] == ["zero-violation"] * 3
+
+    assert workspace.discard() == ()
+    assert len(os.listdir("/proc/self/fd")) == descriptors
+
+
+@STEPS
+def test_a_bystander_moved_into_another_recordings_root_is_refused(ext4_volume, step):
+    workspace = allocate_workspace(ext4_volume)
+    one, bystander = publisher.build_seed(workspace, variant="clean")
+    first = _recorded_in(workspace, one, bystander)
+    beside = workspace.path / "beside"
+    beside.mkdir()
+    root, other = publisher.build_seed_in(beside, variant="clean")
+    second = _recorded_in(workspace, root, other)
+    _sentinel(bystander.project_root)
+    os.rename(bystander.project_root, root.project_root / "bystander")
+    bystander.project_root.mkdir()
+
+    _refused(step, second, "bystander")
+
+    assert first.workload.workspace is workspace
+    assert (root.project_root / "bystander" / "sentinel").read_bytes() == SENTINEL
+
+
+@STEPS
+def test_a_bystander_whose_parent_became_a_file_is_refused(ext4_volume, step):
+    workspace = allocate_workspace(ext4_volume)
+    root, _sibling = publisher.build_seed(workspace, variant="clean")
+    beside = workspace.path / "beside"
+    beside.mkdir()
+    bystander, _other = publisher.build_seed_in(beside, variant="clean")
+    recording = _recorded_in(workspace, root, bystander)
+    os.rename(beside, workspace.path / "aside")
+    beside.write_bytes(b"")
+    before = _digest(root)
+
+    _refused(step, recording, "no longer where it was declared")
+
+    assert _digest(root) == before
 
 
 def test_a_missing_bystander_is_refused_before_the_act(ext4_volume):
