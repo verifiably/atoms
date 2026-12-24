@@ -8,6 +8,7 @@ refuses by raising.
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 from collections.abc import Callable
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from atoms.coordinator import execute
 from atoms.core.canonical import from_canonical_json
 from atoms.core.effects import Effect, variant_name
 from atoms.fs.backend import Backend
@@ -185,6 +187,27 @@ def recorded_effects(stream: Stream, txid: str) -> tuple[Effect, ...]:
     raise KeyError(f"no prepared commit of the stream added a record of transaction {txid}")
 
 
+def _fail_effect(patcher: Patcher, ordinal: int) -> list[str]:
+    """Make the engine's apply fail at the act's effect number `ordinal`, counted from 0.
+
+    The failure is the operating system's refusal of the effect's first write: it is
+    raised where the engine applies the effect, after the effect's `started` commit and
+    before anything of it reaches the filesystem, so the engine's own rollback runs. The
+    returned list names each effect it was raised for. `patcher` undoes it.
+    """
+    failed: list[str] = []
+    apply = execute._apply_effect
+
+    def failing(lease, approved, table, effect):
+        if approved.compiled.spec.effects.index(effect) == ordinal:
+            failed.append(effect.effect_id)
+            raise OSError(errno.EIO, f"effect {ordinal} ({effect.effect_id}) was made to fail")
+        return apply(lease, approved, table, effect)
+
+    patcher.setattr(execute, "_apply_effect", failing)
+    return failed
+
+
 def record(
     workload: Workload,
     *,
@@ -213,20 +236,26 @@ def record(
     raises `RecordingRefused` when a bystander received a mutation other than its own
     capability probing and the creation of its lock file, anything outside every
     declared root was mutated through the backend, a store other than the root's
-    committed, or the act committed no transaction or several. The act's own error, if
-    it raised one, is that refusal's cause. Raises `ValueError` when two of the act's
-    stages would take one name, as two store commits with one label would.
+    committed, the act committed no transaction or several, or the effect `fail_effect`
+    names was never reached. The act's own error, if it raised one, is that refusal's
+    cause. Raises `ValueError` when two of the act's stages would take one name, as two
+    store commits with one label would.
 
-    `fail_effect` is not implemented yet. `sabotage` installs one falsification arm for
-    this recording and audits it on the way out.
+    `fail_effect` is the ordinal, counted from 0 in `Recording.effects`' order, of one
+    effect whose application is made to fail with an `OSError` before it writes anything.
+    The engine then rolls the act back and settles it, all of it recorded; the act sees
+    the engine's error as it would any other, and whatever it raises is kept in
+    `Recording.error`. A negative ordinal is refused with `ValueError`. `sabotage`
+    installs one falsification arm for this recording and audits it on the way out.
     """
-    if fail_effect is not None:
-        raise NotImplementedError("fail_effect is not implemented: a rolled-back act cannot be recorded yet")
+    if fail_effect is not None and fail_effect < 0:
+        raise ValueError(f"fail_effect counts the act's effects from 0, not {fail_effect}")
     root = workload.root
     identities = _check_placement(workload)
 
     stream = Stream()
     foreign_commits: list[tuple[str, str | None]] = []
+    failed: list[str] = []
     result: object = None
     error: Exception | None = None
     try:
@@ -251,6 +280,8 @@ def record(
             stale_commit=None if sabotage is None else sabotage.stale_commit,
             foreign_commits=foreign_commits,
         )
+        if fail_effect is not None:
+            failed = _fail_effect(patcher, fail_effect)
         try:
             result = workload.act(recording_backend)
         except Exception as raised:  # noqa: BLE001 - the consumer's own error is part of the recording
@@ -277,6 +308,8 @@ def record(
             + "; ".join(f"{path}, {label}" for path, label in foreign_commits[:_REPORTED_VIOLATIONS])
             + ")"
         )
+    if fail_effect is not None and not failed:
+        refusals.append(f"the act reached no effect {fail_effect}, so nothing was made to fail")
     found = _the_acts_record(stream)
     if isinstance(found, str) or refusals:
         reasons = [*refusals, found] if isinstance(found, str) else refusals

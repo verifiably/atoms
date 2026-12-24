@@ -44,9 +44,11 @@ def test_the_persistence_cut_package_exports_the_approved_public_names():
     from atoms import persistence_cut
 
     assert persistence_cut.__all__ == [
+        "CERTIFIED_EFFECT_KINDS",
         "Cell",
         "CutPolicy",
         "CutRoot",
+        "KillPoint",
         "PendingCapExceeded",
         "Position",
         "PositionIdentity",
@@ -60,8 +62,10 @@ def test_the_persistence_cut_package_exports_the_approved_public_names():
         "Workspace",
         "WorkspaceRefused",
         "allocate_workspace",
+        "arm_kill",
         "enumerate_cells",
         "halt_cause",
+        "kill_points",
         "record",
         "sweep",
     ]

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import atoms.persistence_cut.workload as workload_module
+from atoms.coordinator import execute
 from atoms.fs.lock import acquire_project_lock
 from atoms.fs.platform import select_backend
 from atoms.persistence_cut import (
@@ -776,8 +777,8 @@ def test_a_refusal_of_the_arguments_or_the_placement_leaves_the_patcher_alone(ex
     try:
         if refused == "arguments":
             workload = _stand_in(workspace, root, bystander, variant="clean", act=act)
-            with pytest.raises(NotImplementedError, match="fail_effect"):
-                record(workload, backend=select_backend(), patcher=patcher, fail_effect=0)
+            with pytest.raises(ValueError, match="fail_effect"):
+                record(workload, backend=select_backend(), patcher=patcher, fail_effect=-1)
         else:
             outside = Workload("outside", allocate_workspace(ext4_volume), root, (bystander,), act)
             with pytest.raises(RecordingRefused, match="outside the workspace"):
@@ -800,15 +801,19 @@ def test_a_refused_recording_leaves_no_patch_behind(ext4_volume):
     assert Store.transaction is transaction
 
 
-def test_fail_effect_is_refused_as_unimplemented(ext4_volume):
+def test_a_failed_effect_leaves_no_patch_behind(ext4_volume):
     workspace, root, bystander = _seeded(ext4_volume, "clean")
-    ran = []
-    workload = _stand_in(workspace, root, bystander, variant="clean", act=lambda backend: ran.append("ran"))
+    apply = execute._apply_effect
 
-    with pytest.raises(NotImplementedError, match="fail_effect"):
-        record(workload, backend=select_backend(), patcher=pytest.MonkeyPatch(), fail_effect=0)
+    recording = record(
+        _stand_in(workspace, root, bystander, variant="clean"),
+        backend=select_backend(),
+        patcher=pytest.MonkeyPatch(),
+        fail_effect=0,
+    )
 
-    assert ran == []
+    assert isinstance(recording.error, OSError)
+    assert execute._apply_effect is apply
 
 
 def test_a_sabotage_arm_is_installed_for_the_recording(ext4_volume):
