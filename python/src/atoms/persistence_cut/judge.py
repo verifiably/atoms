@@ -23,6 +23,7 @@ from atoms.persistence_cut.state import WorldTree
 from atoms.persistence_cut.stream import DB_FAMILY
 from atoms.store.blobs import BLOBS_DIRECTORY
 from atoms.store.errors import MetadataStoreInvalid
+from atoms.store.records import StoredRecord
 from atoms.store.workspace import STAGING_PARENT, WORK_PARENT
 
 LOCK_LEAF = "lock"  # `acquire_project_lock`'s metadata_root child (`fs/lock.py:217`)
@@ -145,7 +146,9 @@ class CellResult:
     it returned nothing because it ended in a halt or an access refusal: the kind (`halt`
     or `refusal`) and the reason, and `observation` then says nothing. `residue` lists,
     as `(path, what differs)`, every path of the act that a state with the act undecided
-    left unlike the seed; it is only ever filled for a cell judged for an act.
+    left unlike the seed; it is only ever filled for a cell judged for an act. `record` is
+    the record `projection` projects, as it was read after the first call; `None` where
+    there was none, or the store was not read.
     """
 
     agrees: bool
@@ -160,6 +163,7 @@ class CellResult:
     observation: object = None
     unobserved: tuple[str, str] | None = None
     residue: tuple[tuple[str, str], ...] = ()
+    record: StoredRecord | None = None
 
 
 def world_tree(project_root: str | Path, metadata_root: str | Path) -> WorldTree:
@@ -783,6 +787,7 @@ def run_cell(
         observation=None if halted else first.value,
         unobserved=(HALT, first.reason or "") if halted else None,
         residue=residue,
+        record=record,
     )
 
 

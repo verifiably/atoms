@@ -55,11 +55,13 @@ def test_the_persistence_cut_package_exports_the_approved_public_names():
         "Stage",
         "SweepAccounting",
         "SweepReport",
+        "Unobserved",
         "Workload",
         "Workspace",
         "WorkspaceRefused",
         "allocate_workspace",
         "enumerate_cells",
+        "halt_cause",
         "record",
         "sweep",
     ]

@@ -17,6 +17,7 @@ from typing import Literal, Protocol
 from atoms.core.effects import occurrences
 from atoms.persistence_cut.cells import Cell, SweepAccounting, survivor_product
 from atoms.persistence_cut.judge import Act, CellResult, RecoverySpy, run_cell, world_digest
+from atoms.persistence_cut.pin import HaltFacts, Unobserved, halt_facts, pin_mismatches, staging_creation_mode
 from atoms.persistence_cut.projection import inspect
 from atoms.persistence_cut.rebuild import create_roots, discard_roots, reconstruct
 from atoms.persistence_cut.stages import (
@@ -187,22 +188,6 @@ class StageCoverage:
 
 
 @dataclass(frozen=True)
-class Unobserved:
-    """A position the consumer's assertion was never asked about, because recovery of its
-    state ended in a halt or an access refusal.
-
-    `identity` names the position without run data and is `None` for a position of a bare
-    stream; `cut` is the raw cut, kept for diagnosis. `kind` is `halt` or `refusal`, and
-    `reason` the engine's own text for it.
-    """
-
-    identity: PositionIdentity | None
-    cut: int
-    kind: str
-    reason: str
-
-
-@dataclass(frozen=True)
 class ConsumerDisagreement:
     """A position at which the consumer observed something other than it was owed."""
 
@@ -236,7 +221,8 @@ class SweepReport:
     `consumer_disagreements` (the consumer observed something other than it was owed) and
     `residue` (a path of the act left unlike the seed where the act was undecided).
     `unobserved` lists, by position, every state whose recovery ended in a halt or an
-    explained refusal, where the consumer's assertion was not consulted.
+    explained refusal, where the consumer's assertion was not consulted, each halt with its
+    facts; `check_pin` matches them against the positions a pin names.
 
     `stages` gives each stage its covered positions and whether it is co-located or
     ordering-only. `no_record_positions` counts the positions whose state held no record
@@ -316,6 +302,27 @@ class SweepReport:
             return VIOLATION
         return INCONCLUSIVE if self.unobserved else ZERO_VIOLATION
 
+    def check_pin(self, pin: Sequence[tuple[PositionIdentity, str]]) -> tuple[str, ...]:
+        """Every way the unobserved positions and `pin` fail to match one to one, as
+        text; empty when they match.
+
+        `pin` holds one `(identity, cause)` pair for each position known to be unobserved
+        and tracked in an open task: the identity as `unobserved` lists it, and the cause
+        `halt_cause` gives. A pinned test asserts that this is empty and that `verdict` is
+        `inconclusive`, and keeps every other assertion of a clean sweep; it certifies
+        nothing.
+
+        Raises `ValueError` for a pin that could not be exact: one that holds an identity
+        twice, names anything but one of `halt_cause`'s named causes, or names a position
+        before the act's `prepared` commit, where two recordings of one act need not list
+        equal positions. An unobserved position there is a mismatch whatever the pin
+        holds. Also raises it for the report of a bare stream, which has no stages.
+        """
+        names = [stage.name for stage in self.stages]
+        if PREPARED not in names:
+            raise ValueError("the report has no prepared stage, so no position of it can be pinned")
+        return pin_mismatches(self.unobserved, pin, before_record=names[: names.index(PREPARED)])
+
     def to_json(self) -> dict[str, object]:
         """The report as plain JSON values. An observation or an owed value is given by
         its `repr`, since a consumer's values are its own."""
@@ -367,6 +374,7 @@ class SweepReport:
                 "cut": entry.cut,
                 "kind": entry.kind,
                 "reason": entry.reason,
+                "facts": None if entry.facts is None else _plain(dataclasses.asdict(entry.facts)),
             }
             for entry in self.unobserved
         ]
@@ -375,6 +383,15 @@ class SweepReport:
             for entry in self.residue
         ]
         return document
+
+
+def _plain(value: object) -> object:
+    """`value` with every tuple in it a list, as JSON reads it back."""
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
 
 
 def with_accounting(report: SweepReport, accounting: SweepAccounting) -> SweepReport:
@@ -409,6 +426,22 @@ def _stage_coverage(stream: Stream, txid: str, labelled: Counter[str | None]) ->
     )
 
 
+def _facts(stream: Stream, result: CellResult) -> HaltFacts | None:
+    """The facts of a halted state, from the act's record as it was read after the hook;
+    `None` where the hook did not halt or the record holds no diagnostic."""
+    record = result.record
+    if not result.halted or record is None or record.halt_diagnostic is None:
+        return None
+    diagnostic = record.halt_diagnostic
+    return halt_facts(
+        diagnostic,
+        record.spec.effects,
+        None
+        if diagnostic.effect_id is None
+        else staging_creation_mode(stream, record.txid, diagnostic.effect_id),
+    )
+
+
 def sweep_cells(
     stream: Stream,
     cells: Sequence[Cell],
@@ -435,7 +468,8 @@ def sweep_cells(
     `txid` is the act's transaction. With it the judge projects that transaction's
     record, the positional cross-check holds every position cut before the act's
     `prepared` commit to a state with no record of the act and every later one to a state
-    with one, the residue rule runs, and each unobserved position carries its identity.
+    with one, the residue rule runs, and each unobserved position carries its identity
+    and, for a halt, its facts.
     `earlier_records` is the projection of every record the seed held, as
     `check_recording` returns it; each is compared in every state whose store can be read.
 
@@ -508,13 +542,14 @@ def sweep_cells(
 
             if result.unobserved is not None:
                 kind, reason = result.unobserved
+                facts = None if act is None else _facts(stream, result)
                 if cell.positions:
                     unobserved.extend(
-                        Unobserved(position.identity, position.cut, kind, reason)
+                        Unobserved(position.identity, position.cut, kind, reason, facts)
                         for position in cell.positions
                     )
                 else:
-                    unobserved.append(Unobserved(None, cell.cut, kind, reason))
+                    unobserved.append(Unobserved(None, cell.cut, kind, reason, facts))
             elif not counts["failed"]:
                 for position in cell.positions:
                     owed = expect(position)
