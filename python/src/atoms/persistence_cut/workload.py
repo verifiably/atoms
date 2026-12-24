@@ -1,0 +1,294 @@
+"""A consumer workload and its recording: one real write act, one root under cut.
+
+A consumer declares the root its act writes transactionally, the workspace that root
+lies in, and every other root the act enters as a bystander. `record` runs the act once
+against a recording backend and returns what the act did to the root under cut, or
+refuses by raising.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from atoms.core.canonical import from_canonical_json
+from atoms.core.effects import variant_name
+from atoms.fs.backend import Backend
+from atoms.persistence_cut.judge import world_digest
+from atoms.persistence_cut.recorder import (
+    RecordingCutBackend,
+    RootUnderCutBackend,
+    attach_store_sequencer,
+    backup_db,
+    snapshot_seed,
+)
+from atoms.persistence_cut.sabotage import Sabotage, audit_sabotage, install_sabotage
+from atoms.persistence_cut.stream import Commit, Seed, Stream
+from atoms.persistence_cut.workspace import (
+    DirectoryIdentity,
+    Workspace,
+    WorkspaceRefused,
+    confined_directory,
+    hold_directories,
+    verify_workspace,
+)
+
+# The first cut of a consumer recording: the seed world, with nothing of the act durable.
+# Cut 0, the empty world before the seed, is not a state the act can leave.
+FIRST_CUT = 1
+
+_REPORTED_VIOLATIONS = 8
+
+
+class RecordingRefused(Exception):
+    """A workload cannot be recorded as one act on one root inside its workspace."""
+
+
+class Patcher(Protocol):
+    """What `record` needs of a patcher: `pytest.MonkeyPatch` is one."""
+
+    def setattr(self, target: object, name: str, value: object) -> None: ...
+
+    def undo(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class CutRoot:
+    """One root, as the two directories the engine is given for it."""
+
+    project_root: Path
+    metadata_root: Path
+
+
+@dataclass(frozen=True)
+class Workload:
+    """One consumer act and where it runs.
+
+    `act` is given the recording backend and must put it where its composition root
+    hands a backend to the engine. `root` is the one root the act writes
+    transactionally; it lies in `workspace`. `bystanders` are roots the act may enter
+    but must not write.
+    """
+
+    name: str
+    workspace: Workspace
+    root: CutRoot
+    bystanders: tuple[CutRoot, ...]
+    act: Callable[[Backend], object]
+
+
+@dataclass(frozen=True)
+class Recording:
+    """One recorded act.
+
+    `stream` holds the root under cut's traffic alone. `txid` is the one transaction
+    record the act's `prepared` commit added. `effect_kinds` names the kinds of effect
+    in that transaction. `result` is what the act returned and `error` what it raised
+    (one of them is `None`). `root_identities` are the identities of the root's project
+    and metadata directories, held from before the act. `seed_digest` and `final_digest`
+    are the live world's digest immediately before and after the act, the database
+    family left out.
+    """
+
+    workload: Workload
+    stream: Stream
+    txid: str
+    first_cut: int
+    effect_kinds: frozenset[str]
+    result: object
+    error: Exception | None
+    root_identities: tuple[DirectoryIdentity, DirectoryIdentity]
+    seed_digest: str
+    final_digest: str
+
+
+def _overlap(ours: str, theirs: str) -> str | None:
+    """How a bystander's directory overlaps one of the root's, or `None` when disjoint."""
+    if theirs == ours:
+        return "is the root under cut's own directory"
+    if theirs.startswith(ours + os.sep):
+        return "lies inside the root under cut's directory"
+    if ours.startswith(theirs + os.sep):
+        return "lies around the root under cut's directory"
+    return None
+
+
+def _check_placement(workload: Workload) -> tuple[DirectoryIdentity, DirectoryIdentity]:
+    """The identities of the root's two directories, once the workload is placed as
+    confinement requires: the workspace is the one this process allocated, both
+    directories lie strictly inside it with no symbolic link on the way, and every
+    bystander directory is disjoint from both."""
+    workspace, root = workload.workspace, workload.root
+    verify_workspace(workspace)
+    try:
+        identities = (
+            confined_directory(workspace, root.project_root),
+            confined_directory(workspace, root.metadata_root),
+        )
+    except WorkspaceRefused as refused:
+        raise RecordingRefused(f"the root under cut is not confined: {refused}") from refused
+    for bystander in workload.bystanders:
+        for theirs in (bystander.project_root, bystander.metadata_root):
+            for ours in (root.project_root, root.metadata_root):
+                fault = _overlap(os.path.realpath(ours), os.path.realpath(theirs))
+                if fault is not None:
+                    raise RecordingRefused(f"bystander directory {theirs} {fault} {ours}")
+    return identities
+
+
+def _transaction_records(image: bytes | None) -> dict[str, str]:
+    """`txid -> spec_json` for every transaction record in one store backup."""
+    if image is None:
+        return {}
+    memory = sqlite3.connect(":memory:")
+    try:
+        memory.deserialize(image)
+        return dict(memory.execute("SELECT txid, spec_json FROM transaction_record"))
+    finally:
+        memory.close()
+
+
+def _the_acts_record(stream: Stream) -> tuple[str, str] | str:
+    """The `(txid, spec_json)` of the one record the act's `prepared` commit added, or
+    the reason the stream does not hold exactly one transaction."""
+    backup_before = 0
+    added: list[dict[str, str]] = []
+    for event in stream.events:
+        if type(event) is Seed:
+            backup_before = event.backup_id
+        elif type(event) is Commit:
+            if event.label == "prepared":
+                before = _transaction_records(stream.backups[backup_before])
+                after = _transaction_records(stream.backups[event.backup_id])
+                added.append({txid: spec for txid, spec in after.items() if txid not in before})
+            backup_before = event.backup_id
+    if not added:
+        return "the act committed no transaction on the root under cut"
+    if len(added) > 1:
+        return f"the act committed {len(added)} transactions on the root under cut, not one"
+    if len(added[0]) != 1:
+        return (
+            f"the act's prepared commit added {len(added[0])} transaction records, not one"
+        )
+    return next(iter(added[0].items()))
+
+
+def record(
+    workload: Workload,
+    *,
+    backend: Backend,
+    patcher: Patcher,
+    fail_effect: int | None = None,
+    sabotage: Sabotage | None = None,
+) -> Recording:
+    """Record `workload.act` once, against `backend`, and return the recording.
+
+    The act runs exactly once and is given a recording backend wrapping `backend`.
+    `record` snapshots the seed, installs the store sequencer on the root's metadata
+    root, runs the act, and keeps what the act returned or raised.
+
+    **The patcher must be made for this call.** `record` undoes every patch it
+    installed before it returns or raises, by calling `patcher.undo()`, which reverts
+    everything on that patcher: a patch the caller put on the same object is undone
+    with them. Pass a fresh `pytest.MonkeyPatch()`, never a shared fixture. Only a
+    refusal of the arguments or the placement, raised before the seed is read or
+    anything is patched, leaves the patcher alone.
+
+    Raises `WorkspaceRefused` when the workload's workspace is not the directory this
+    process allocated, and `RecordingRefused`, before the act runs, when the root under
+    cut does not lie strictly inside that workspace, is reached through a symbolic
+    link, or overlaps a bystander. After the act, and before its result is handed back,
+    raises `RecordingRefused` when a bystander received a mutation other than its own
+    capability probing and the creation of its lock file, anything outside every
+    declared root was mutated through the backend, a store other than the root's
+    committed, or the act committed no transaction or several. The act's own error, if
+    it raised one, is that refusal's cause.
+
+    `fail_effect` is not implemented yet. `sabotage` installs one falsification arm for
+    this recording and audits it on the way out.
+    """
+    if fail_effect is not None:
+        raise NotImplementedError("fail_effect is not implemented: a rolled-back act cannot be recorded yet")
+    root = workload.root
+    identities = _check_placement(workload)
+
+    stream = Stream()
+    foreign_commits: list[tuple[str, str | None]] = []
+    result: object = None
+    error: Exception | None = None
+    try:
+        if sabotage is not None:
+            install_sabotage(stream, sabotage)
+        snapshot_seed(str(root.project_root), str(root.metadata_root), stream)
+        database = root.metadata_root / "atoms.db"
+        stream.backups[0] = backup_db(database) if database.exists() else None
+        seed_digest = world_digest(root.project_root, root.metadata_root)
+        stream.events.append(Seed(seed_digest, 0))
+
+        recording_backend = RootUnderCutBackend(
+            RecordingCutBackend(backend, stream),
+            backend,
+            root=(root.project_root, root.metadata_root),
+            bystanders=[(member.project_root, member.metadata_root) for member in workload.bystanders],
+        )
+        attach_store_sequencer(
+            stream,
+            patcher,
+            str(root.metadata_root),
+            stale_commit=None if sabotage is None else sabotage.stale_commit,
+            foreign_commits=foreign_commits,
+        )
+        try:
+            result = workload.act(recording_backend)
+        except Exception as raised:  # noqa: BLE001 - the consumer's own error is part of the recording
+            error = raised
+    finally:
+        patcher.undo()
+    final_digest = world_digest(root.project_root, root.metadata_root)
+    stream.final_world_digest = final_digest
+
+    refusals: list[str] = []
+    violations = recording_backend.violations
+    if violations:
+        shown = "; ".join(violations[:_REPORTED_VIOLATIONS])
+        more = len(violations) - _REPORTED_VIOLATIONS
+        refusals.append(
+            "the act mutated outside the root under cut ("
+            + shown
+            + (f"; and {more} more" if more > 0 else "")
+            + ")"
+        )
+    if foreign_commits:
+        refusals.append(
+            "a store other than the root's committed ("
+            + "; ".join(f"{path}, {label}" for path, label in foreign_commits[:_REPORTED_VIOLATIONS])
+            + ")"
+        )
+    found = _the_acts_record(stream)
+    if isinstance(found, str) or refusals:
+        reasons = [*refusals, found] if isinstance(found, str) else refusals
+        raise RecordingRefused(f"{workload.name}: " + "; ".join(reasons)) from error
+    txid, spec_json = found  # the one record the act's `prepared` commit added
+
+    if sabotage is not None:
+        audit_sabotage(stream, sabotage)
+    hold_directories(
+        workload.workspace,
+        {root.project_root: identities[0], root.metadata_root: identities[1]},
+    )
+    return Recording(
+        workload=workload,
+        stream=stream,
+        txid=txid,
+        first_cut=FIRST_CUT,
+        effect_kinds=frozenset(variant_name(effect) for effect in from_canonical_json(spec_json).effects),
+        result=result,
+        error=error,
+        root_identities=identities,
+        seed_digest=seed_digest,
+        final_digest=final_digest,
+    )

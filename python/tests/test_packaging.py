@@ -40,6 +40,23 @@ def test_every_shipped_subpackage_is_declared_as_an_import_name():
     ]
 
 
+def test_the_persistence_cut_package_exports_the_approved_public_names():
+    from atoms import persistence_cut
+
+    assert persistence_cut.__all__ == [
+        "CutRoot",
+        "Recording",
+        "RecordingRefused",
+        "Workload",
+        "Workspace",
+        "WorkspaceRefused",
+        "allocate_workspace",
+        "record",
+    ]
+    missing = [name for name in persistence_cut.__all__ if not hasattr(persistence_cut, name)]
+    assert missing == []
+
+
 def test_the_coordinator_command_module_exports_the_approved_public_names():
     from atoms.chain import inspect as chain_inspect
     from atoms.chain.model import Entry as ChainEntry

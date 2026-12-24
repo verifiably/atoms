@@ -16,6 +16,13 @@ Store COMMITs share one sequencer with the recording backend (`attach_store_sequ
 each successful `Store.transaction()` exit appends a `Commit` event labelled from the
 mutating `_StoreTransaction` method actually called inside it -- not from a precomputed,
 effect-counted schedule, which only a single-effect act could have.
+
+A consumer act has one root under cut and may enter others. `RootUnderCutBackend` is the
+backend such an act is given: it sends the root under cut's traffic to the recorder and
+every other root's straight to the real backend, after checking it, so a bystander's
+traffic never reaches the stream. Which root a call belongs to is read from where its
+descriptor was opened, never from a leaf name. The sequencer likewise attributes each
+store commit to a store by its database path when asked to.
 """
 
 from __future__ import annotations
@@ -24,8 +31,11 @@ import contextlib
 import os
 import sqlite3
 import stat
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
+from atoms.fs.bootstrap import PROBE_DIRECTORY
 from atoms.persistence_cut.stream import (
     DB_FAMILY,
     Barrier,
@@ -380,6 +390,277 @@ class RecordingCutBackend:
         self._emit_barrier(covered, kind="directory")
 
 
+# --- one root under cut, every other root a bystander ---------------------------
+
+ROOT = "root under cut"
+BYSTANDER = "bystander"
+UNDECLARED = "undeclared"
+
+# The project lock's name beneath a metadata root (`atoms.fs.lock`).
+_LOCK_FILE = "lock"
+
+
+@dataclass(frozen=True)
+class Origin:
+    """Where a descriptor was opened: whose directory it lies in, the path it was opened
+    at, and whether that is at or beneath a bystander's probe directory."""
+
+    owner: str  # ROOT | BYSTANDER | UNDECLARED
+    path: str
+    probe: bool = False
+
+
+def _at_or_beneath(path: str, directory: str) -> bool:
+    return path == directory or path.startswith(directory + os.sep)
+
+
+class RootUnderCutBackend:
+    """The backend a consumer act is given: one root is recorded, the others pass through.
+
+    Every call is routed by the origin of the descriptor it names. A descriptor's origin
+    is fixed when it is opened: `open_root` by the path it is given, every other open and
+    creation by its parent descriptor's path and the name beneath it. A leaf name alone
+    decides nothing: the root under cut has a `lock` and a `probe` directory too.
+
+    - A descriptor at or beneath one of the root under cut's two directories goes to the
+      recorder, which records it exactly as it records a single-root act.
+    - A descriptor at or beneath one of a bystander's two directories goes straight to
+      the real backend and leaves no event, token or pending key in the stream. Opening,
+      locking, flushing and closing are expected there, and so are two kinds of
+      mutation: any through a descriptor at or beneath the bystander's probe directory
+      (lease entry probes the volume's capabilities), and the creation of the lock file
+      directly beneath the bystander's metadata root (the first locking of a root makes
+      it). Any other mutation, a write to that lock file included, is kept in
+      `violations`.
+    - A descriptor anywhere else belongs to no declared root. It passes through
+      unrecorded, and a mutation through it is a violation too.
+
+    Violations are collected, not raised: the act runs to its end as it would without the
+    recorder, and whoever recorded it refuses the recording afterwards.
+    """
+
+    def __init__(
+        self,
+        recorder: RecordingCutBackend,
+        inner,
+        *,
+        root: Sequence[str | Path],
+        bystanders: Sequence[Sequence[str | Path]],
+    ) -> None:
+        self._recorder = recorder
+        self._inner = inner
+        self._root = tuple(os.path.realpath(directory) for directory in root)
+        self._bystanders = tuple(
+            (os.path.realpath(project_root), os.path.realpath(metadata_root))
+            for project_root, metadata_root in bystanders
+        )
+        self._origins: dict[int, Origin] = {}
+        self.violations: list[str] = []
+
+    # --- origins ---------------------------------------------------------------------
+    def origin(self, fd: int) -> Origin:
+        """Where `fd` was opened. A descriptor this backend did not open belongs to no
+        declared root."""
+        found = self._origins.get(fd)
+        if found is not None:
+            return found
+        return Origin(UNDECLARED, f"descriptor {fd}, not opened through this backend")
+
+    def _classify(self, path: str) -> Origin:
+        if any(_at_or_beneath(path, directory) for directory in self._root):
+            return Origin(ROOT, path)
+        for project_root, metadata_root in self._bystanders:
+            if _at_or_beneath(path, metadata_root):
+                probe = os.path.join(metadata_root, PROBE_DIRECTORY)
+                return Origin(BYSTANDER, path, _at_or_beneath(path, probe))
+            if _at_or_beneath(path, project_root):
+                return Origin(BYSTANDER, path)
+        return Origin(UNDECLARED, path)
+
+    def _beneath(self, parent: Origin, name: str) -> Origin:
+        return self._classify(os.path.normpath(os.path.join(parent.path, name)))
+
+    def _is_a_bystanders_lock(self, origin: Origin) -> bool:
+        return origin.owner == BYSTANDER and any(
+            origin.path == os.path.join(metadata_root, _LOCK_FILE)
+            for _project_root, metadata_root in self._bystanders
+        )
+
+    def _serving(self, origin: Origin):
+        return self._recorder if origin.owner == ROOT else self._inner
+
+    def _opened(self, fd: int, origin: Origin, *, recorded: bool) -> int:
+        # A descriptor is the root under cut's only when the recorder opened it and so
+        # holds its token.
+        if origin.owner == ROOT and not recorded:
+            origin = Origin(UNDECLARED, origin.path)
+        self._origins[fd] = origin
+        return fd
+
+    def _open_beneath(self, method: str, parent_fd: int, name: str, **options) -> int:
+        """A pure open: routed by where the opened object lies."""
+        origin = self._beneath(self.origin(parent_fd), name)
+        fd = getattr(self._serving(origin), method)(parent_fd, name, **options)
+        return self._opened(fd, origin, recorded=origin.owner == ROOT)
+
+    def _unrecorded(self, method: str, *origins: Origin) -> None:
+        """Note a mutating call the recorder did not see. Outside the root under cut the
+        only mutations expected are a bystander's own capability probing."""
+        if all(origin.owner == BYSTANDER and origin.probe for origin in origins):
+            return
+        where = " and ".join(dict.fromkeys(f"{origin.owner} {origin.path}" for origin in origins))
+        self.violations.append(f"{where}: {method}")
+
+    # --- opens -----------------------------------------------------------------------
+    def open_root(self, path: str) -> int:
+        origin = self._classify(os.path.realpath(path))
+        fd = self._serving(origin).open_root(path)
+        return self._opened(fd, origin, recorded=origin.owner == ROOT)
+
+    def open_child_directory(self, parent_fd: int, name: str) -> int:
+        return self._open_beneath("open_child_directory", parent_fd, name)
+
+    def open_directory_handle(self, parent_fd: int, name: str) -> int:
+        return self._open_beneath("open_directory_handle", parent_fd, name)
+
+    def open_existing(
+        self, parent_fd: int, name: str, *, read_write: bool = False, nofollow: bool = False
+    ) -> int:
+        return self._open_beneath(
+            "open_existing", parent_fd, name, read_write=read_write, nofollow=nofollow
+        )
+
+    def open_regular_nofollow(self, parent_fd: int, name: str) -> int:
+        return self._open_beneath("open_regular_nofollow", parent_fd, name)
+
+    def symlink_fingerprint(self, parent_fd: int, name: str):
+        return self._serving(self.origin(parent_fd)).symlink_fingerprint(parent_fd, name)
+
+    # --- locks and closes ------------------------------------------------------------
+    def lock_exclusive(self, fd: int) -> None:
+        self._serving(self.origin(fd)).lock_exclusive(fd)
+
+    def try_lock_exclusive(self, fd: int) -> bool:
+        return self._serving(self.origin(fd)).try_lock_exclusive(fd)
+
+    def close_fd(self, fd: int) -> None:
+        self._serving(self.origin(fd)).close_fd(fd)
+        self._origins.pop(fd, None)
+
+    def detach_fd(self, fd: int) -> None:
+        # Detaching hands the descriptor to its caller, who still closes it through the
+        # backend: the origin stays until that close.
+        self._serving(self.origin(fd)).detach_fd(fd)
+
+    # --- creation: the new entry belongs to the directory it is made in --------------
+    def create_exclusive(self, parent_fd: int, name: str, mode: int) -> int:
+        parent = self.origin(parent_fd)
+        recorded = parent.owner == ROOT
+        fd = self._serving(parent).create_exclusive(parent_fd, name, mode)
+        if not recorded:
+            self._unrecorded("create_exclusive", parent)
+        return self._opened(fd, self._beneath(parent, name), recorded=recorded)
+
+    def create_or_open(self, parent_fd: int, name: str, mode: int) -> int:
+        parent = self.origin(parent_fd)
+        recorded = parent.owner == ROOT
+        if recorded:
+            fd = self._recorder.create_or_open(parent_fd, name, mode)
+        else:
+            try:
+                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                existed = True
+            except FileNotFoundError:
+                existed = False
+            fd = self._inner.create_or_open(parent_fd, name, mode)
+            if not existed and not self._is_a_bystanders_lock(self._beneath(parent, name)):
+                self._unrecorded("create_or_open", parent)
+        return self._opened(fd, self._beneath(parent, name), recorded=recorded)
+
+    def mkdir_child(self, parent_fd: int, name: str, mode: int) -> None:
+        parent = self.origin(parent_fd)
+        self._serving(parent).mkdir_child(parent_fd, name, mode)
+        if parent.owner != ROOT:
+            self._unrecorded("mkdir_child", parent)
+
+    def symlink_child(self, parent_fd: int, name: str, target: str) -> None:
+        parent = self.origin(parent_fd)
+        self._serving(parent).symlink_child(parent_fd, name, target)
+        if parent.owner != ROOT:
+            self._unrecorded("symlink_child", parent)
+
+    # --- removal -----------------------------------------------------------------------
+    def unlink_child(self, parent_fd: int, name: str) -> None:
+        parent = self.origin(parent_fd)
+        self._serving(parent).unlink_child(parent_fd, name)
+        if parent.owner != ROOT:
+            self._unrecorded("unlink_child", parent)
+
+    def rmdir_child(self, parent_fd: int, name: str) -> None:
+        parent = self.origin(parent_fd)
+        self._serving(parent).rmdir_child(parent_fd, name)
+        if parent.owner != ROOT:
+            self._unrecorded("rmdir_child", parent)
+
+    # --- rename / exchange / hard link: recorded only when wholly inside the root ----
+    def transfer_noclobber(self, src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+        source, destination = self.origin(src_fd), self.origin(dst_fd)
+        if source.owner == ROOT and destination.owner == ROOT:
+            self._recorder.transfer_noclobber(src_fd, src, dst_fd, dst)
+            return
+        self._inner.transfer_noclobber(src_fd, src, dst_fd, dst)
+        self._unrecorded("transfer_noclobber", source, destination)
+
+    def exchange(self, parent_fd: int, left: str, right: str) -> None:
+        parent = self.origin(parent_fd)
+        self._serving(parent).exchange(parent_fd, left, right)
+        if parent.owner != ROOT:
+            self._unrecorded("exchange", parent)
+
+    def link_anchor(self, src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+        source, destination = self.origin(src_fd), self.origin(dst_fd)
+        if source.owner == ROOT and destination.owner == ROOT:
+            self._recorder.link_anchor(src_fd, src, dst_fd, dst)
+            return
+        self._inner.link_anchor(src_fd, src, dst_fd, dst)
+        self._unrecorded("link_anchor", source, destination)
+
+    # --- content and metadata ----------------------------------------------------------
+    def write(self, fd: int, data: bytes) -> int:
+        origin = self.origin(fd)
+        written = self._serving(origin).write(fd, data)
+        if origin.owner != ROOT:
+            self._unrecorded("write", origin)
+        return written
+
+    def set_mode(self, fd: int, mode: int) -> None:
+        origin = self.origin(fd)
+        self._serving(origin).set_mode(fd, mode)
+        if origin.owner != ROOT:
+            self._unrecorded("set_mode", origin)
+
+    def set_marker_xattr(self, fd: int, name: str, value: bytes) -> None:
+        origin = self.origin(fd)
+        self._serving(origin).set_marker_xattr(fd, name, value)
+        if origin.owner != ROOT:
+            self._unrecorded("set_marker_xattr", origin)
+
+    def repair_entry_mode(
+        self, parent_fd: int, name: str, mode: int, *, before_change: Callable[[], None]
+    ) -> None:
+        parent = self.origin(parent_fd)
+        self._serving(parent).repair_entry_mode(parent_fd, name, mode, before_change=before_change)
+        if parent.owner != ROOT:
+            self._unrecorded("repair_entry_mode", parent)
+
+    # --- durable publish: a barrier only for the root under cut ------------------------
+    def flush_file(self, fd: int) -> None:
+        self._serving(self.origin(fd)).flush_file(fd)
+
+    def flush_directory(self, fd: int) -> None:
+        self._serving(self.origin(fd)).flush_directory(fd)
+
+
 # --- the store commit sequencer ------------------------------------------------
 
 
@@ -483,14 +764,31 @@ class _LabelingTransaction:
         return result
 
 
+def _store_database(store: Store) -> str:
+    """The path of the database `store` commits to: `atoms.db` under the metadata root
+    its binding holds."""
+    return os.path.realpath(os.path.join(store._binding.metadata_root_path, "atoms.db"))
+
+
 def attach_store_sequencer(
-    stream: Stream, patcher, metadata_root: str, *, stale_commit: str | None = None
+    stream: Stream,
+    patcher,
+    metadata_root: str,
+    *,
+    stale_commit: str | None = None,
+    foreign_commits: list[tuple[str, str | None]] | None = None,
 ) -> None:
     """Wrap `Store.transaction` so each successful exit appends a labelled `Commit`.
 
     The wrapper runs the original contextmanager to completion and, on success, backs up
     `atoms.db` and appends the event. `patcher` is any object with `setattr` and `undo`;
     undoing it is the caller's.
+
+    `Store.transaction` is patched for every store in the process. A single-root act
+    opens one store, and with `foreign_commits` unset every commit is taken to be on it.
+    Given a list, the sequencer attributes each commit to a store by its database path:
+    a commit on any database but `metadata_root`'s appends `(database path, label)` to
+    that list and nothing to the stream, for the caller to refuse.
 
     `stale_commit` is the specification arm 5, and it is the one sabotage that is not a
     swallowed barrier: the named label's transaction still commits for real, but the
@@ -507,13 +805,18 @@ def attach_store_sequencer(
     """
     original = Store.transaction
     db_path = Path(metadata_root) / "atoms.db"
+    own_database = os.path.realpath(db_path)
 
     @contextlib.contextmanager
     def sequenced(self):
+        database = own_database if foreign_commits is None else _store_database(self)
         with original(self) as txn:
             labeling = _LabelingTransaction(txn)
             yield labeling
         label = labeling.label()
+        if foreign_commits is not None and database != own_database:
+            foreign_commits.append((database, label))
+            return
         if label is None:
             raise AssertionError(
                 "a store transaction committed without a recognized mutating call"
