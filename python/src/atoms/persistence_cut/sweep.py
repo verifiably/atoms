@@ -345,11 +345,11 @@ class SweepReport:
                 "identity": identity(found.identity),
             }
 
-        document: dict[str, object] = {
-            name: value
-            for name, value in dataclasses.asdict(self).items()
-            if name not in {"stages", "consumer_disagreements", "unobserved", "residue"}
-        }
+        # `asdict` copies every value it meets, and a consumer's need not be copyable.
+        counted = dataclasses.replace(
+            self, stages=(), consumer_disagreements=(), unobserved=(), residue=()
+        )
+        document: dict[str, object] = dataclasses.asdict(counted)
         for name in (
             "disagreements",
             "second_pass_violations",

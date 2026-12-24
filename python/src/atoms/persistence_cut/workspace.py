@@ -299,40 +299,53 @@ def _hold(directory: Path) -> _Held:
     return _Held(DirectoryIdentity(info.st_dev, info.st_ino), descriptor)
 
 
-def hold_directories(
-    workspace: Workspace,
-    held: Mapping[Path, DirectoryIdentity],
-    *,
-    bystanders: Sequence[Path] = (),
-) -> None:
-    """Hold the two directories of a root recorded in `workspace`, with the identities the
-    caller saw for them: the workspace's own record of what it may later rebuild.
+def open_directories(
+    identities: Mapping[Path, DirectoryIdentity], *, bystanders: Sequence[Path] = ()
+) -> _HeldRoot:
+    """Open the two directories of a root about to be recorded, with the identities the
+    caller saw for them. Until `release_directories` or the workspace that comes to hold
+    them closes them, neither inode can be given to another directory.
 
     `bystanders` are the directories of the roots the recorded act may enter, which must
     stay disjoint from both. A directory that no longer has the identity the caller saw
-    raises `WorkspaceRefused` and nothing is held. A root already held is held anew.
+    raises `WorkspaceRefused` and nothing is left open.
     """
-    directories: dict[Path, _Held | None] = {}
-    modes: dict[Path, int] = {}
-    backend = select_backend()
+    root = _HeldRoot({}, {}, tuple(bystanders))
     try:
-        for directory, identity in held.items():
-            opened = _hold(directory)
-            directories[directory] = opened
-            if opened.identity != identity:
+        for directory, identity in identities.items():
+            held = _hold(directory)
+            root.directories[directory] = held
+            if held.identity != identity:
                 raise WorkspaceRefused(
                     f"{directory} is not the directory the recording began on"
                 )
-            modes[directory] = stat.S_IMODE(os.fstat(opened.descriptor).st_mode)
     except BaseException:
-        for opened in directories.values():
-            if opened is not None:
-                backend.close_fd(opened.descriptor)
+        release_directories(root)
         raise
-    for root in [root for root in workspace._roots if set(root.directories) & set(directories)]:
-        workspace._roots.remove(root)
-        _release([root])
-    workspace._roots.append(_HeldRoot(directories, modes, tuple(bystanders)))
+    return root
+
+
+def release_directories(root: _HeldRoot) -> None:
+    """Close what `open_directories` opened, for a recording that was not made."""
+    _release([root])
+
+
+def hold_directories(workspace: Workspace, root: _HeldRoot) -> None:
+    """Make an opened root one recorded in `workspace`: the workspace's own record of what
+    it may later rebuild, each directory at the mode it now has.
+
+    Both paths must still name the directories that were opened: anything else raises
+    `WorkspaceRefused` and nothing is held. A root already held is held anew.
+    """
+    for directory, held in root.directories.items():
+        _check_directory(workspace, directory, held)
+    for directory, held in root.directories.items():
+        assert held is not None  # opened, and the harness has removed nothing yet
+        root.modes[directory] = stat.S_IMODE(os.fstat(held.descriptor).st_mode)
+    for former in [former for former in workspace._roots if set(former.directories) & set(root.directories)]:
+        workspace._roots.remove(former)
+        _release([former])
+    workspace._roots.append(root)
 
 
 def held_directories(workspace: Workspace) -> dict[Path, DirectoryIdentity]:

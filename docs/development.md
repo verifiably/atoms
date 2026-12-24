@@ -112,7 +112,8 @@ assert report.verdict == "zero-violation"
 - **The act** receives the recording backend and passes it wherever its composition root hands a
   backend to the engine. It must commit exactly one transaction, on the root under cut. Every
   other root it enters is declared as a bystander, which it may lock and probe but not write;
-  `record` refuses anything else with `RecordingRefused`. All roots are absolute, normalised paths.
+  `record` refuses anything else with `RecordingRefused`. All roots are absolute, normalised paths,
+  and neither directory of the root under cut may hold the other.
 - **The workspace** bounds what a sweep may destroy. By default each state is rebuilt in place, at
   the recorded paths, because the store binds its root's path. Before every rebuild the harness
   checks that the workspace is the one this process allocated, that both directories of the root
@@ -125,6 +126,8 @@ assert report.verdict == "zero-violation"
 - **The policy** sweeps every subset of the pending writes at each cut, up to `pending_cap`.
   `pre_record="boundary"` narrows only the cuts before the act's `prepared` commit, to the subsets
   with none, all, each one alone and each one absent, and the report counts what it left out.
+  Bystanders are never cut: they keep their live state through the whole sweep, so a sweep says
+  nothing about a crash that leaves one of them half written.
 
 ### Verdict
 
@@ -164,15 +167,17 @@ that names an earlier position.
 anything, so the recording holds the engine's rollback. `kill_points(recording)` lists both sides of
 every store commit and of the marks `registration-durable`, `settlement-durable` and
 `lease-released`. The consumer writes its own child process, sends it a pickled point, and runs the
-act there on the backend `arm_kill` returns. Only death by `SIGKILL` counts as a kill, so the child
-must exit with a status of its own when the stage never comes. Have the child also report what it
-entered and completed: kills on opposite sides of one write can recover to the same value.
+act there on the backend `arm_kill` returns. Call `arm_kill` immediately before the act, after any
+transaction that sets the child up: it takes the first transaction prepared after it, on any store,
+for the act. Only death by `SIGKILL` counts as a kill, so the child must exit with a status of its
+own when the stage never comes. Have the child also report what it entered and completed: kills on
+opposite sides of one write can recover to the same value.
 
 ### What each tier claims
 
 | Tier | Evidence | Claim |
 |---|---|---|
-| Model | `sweep` | The consumer's recovery and read in every state the persistence model allows. |
+| Model | `sweep` | The consumer's recovery and read in every state of the root under cut that the policy covers. |
 | Process | Kills through `arm_kill` | The same outcome after a real process death, with the page cache intact. |
 | Physical | The [crash-certification matrix](durability.md#crash-certification-matrix) | Power-cut behaviour of the engine's effects on a certified tuple. A consumer inherits it by effect kind, by asserting that `recording.effect_kinds` is a subset of `CERTIFIED_EFFECT_KINDS`. |
 

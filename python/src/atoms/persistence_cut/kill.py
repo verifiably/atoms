@@ -6,7 +6,8 @@ the point: a chain mark by counting its backend method from the store commit bef
 the lease's release by the descriptor whose hold encloses the act's `prepared` commit. So
 a point holds in a child whose traffic before the act's transaction is not the recorded
 act's. Nothing of an earlier transaction the child recovers on its way in counts: matching
-begins at the act's own `prepared` commit, which no recovery makes.
+begins at the first `prepared` commit after arming, on any store, which no recovery makes.
+That is the act's own only when the child arms after every other transaction it runs.
 """
 
 from __future__ import annotations
@@ -206,6 +207,11 @@ def arm_kill(point: KillPoint, *, backend: Backend, patcher: Patcher) -> Backend
     Returns `backend` wrapped; the child hands that to its act in `backend`'s place, for
     every root it enters. `patcher` takes a wrapper of `Store.transaction`. Undoing it is
     the child's, and a child that is to die need not.
+
+    **Arm immediately before the act**, after any transaction the child runs to set up. The
+    first transaction prepared after this call, on any store, is taken for the act: one that
+    seeds a root would be killed in the act's place, and a reader that is owed the old value
+    would not show it.
 
     `before` a store commit is after the transaction's writes and before its COMMIT, and
     `after` one is once COMMIT has returned; a mark's sides are those of the one backend

@@ -6,16 +6,26 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from atoms.persistence_cut import CutRoot, Recording, WorkspaceRefused
+from atoms.fs.platform import select_backend
+from atoms.persistence_cut import (
+    CutRoot,
+    Recording,
+    Workload,
+    WorkspaceRefused,
+    allocate_workspace,
+    record,
+)
 from atoms.persistence_cut import rebuild as rebuild_module
 from atoms.persistence_cut.judge import world_digest
 from atoms.persistence_cut.workspace import MARKER_NAME
-from tests.persistence_cut.test_sweep import cells_at, recorded, swept, swept_cells
+from tests.persistence_cut import publisher
+from tests.persistence_cut.test_sweep import FILES, NEXT, cells_at, recorded, swept, swept_cells
 
 SENTINEL = b"not the harness's to touch"
 
@@ -158,17 +168,91 @@ def test_a_root_directory_removed_by_anything_but_the_harness_is_refused(ext4_vo
     assert partner_sentinel.read_bytes() == SENTINEL
 
 
+def test_a_root_directory_replaced_during_the_act_is_refused(ext4_volume):
+    """The act publishes, then removes the project root and makes another at its path. The
+    harness held the directory open from before the act, so the new one cannot carry its
+    inode and is refused with what is in it left alone."""
+    workspace = allocate_workspace(ext4_volume)
+    root, bystander = publisher.build_seed(workspace, variant="clean")
+
+    def act(backend):
+        outcome = publisher.publish(backend, root, bystander, FILES, NEXT, variant="clean")
+        _recreated_with_the_same_inode(root.project_root)
+        _sentinel(root.project_root)
+        return outcome
+
+    workload = Workload("replaced", workspace, root, (bystander,), act)
+
+    with pytest.raises(WorkspaceRefused, match="not the directory the harness"):
+        record(workload, backend=select_backend(), patcher=pytest.MonkeyPatch())
+
+    assert (root.project_root / "sentinel").read_bytes() == SENTINEL
+
+
+@STEPS
+def test_a_directory_made_where_the_harness_removed_its_own_is_refused(ext4_volume, monkeypatch, step):
+    """A rebuild removed both directories and could make neither. What something else then
+    puts at one of the paths is not the harness's, though the harness holds that path."""
+    recording = recorded(ext4_volume)
+    root = recording.workload.root
+
+    def failing(directory: Path, mode: int) -> None:
+        raise OSError("no room for a directory")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rebuild_module, "make_directory", failing)
+        with pytest.raises(OSError, match="no room for a directory"):
+            swept(recording)
+    assert not root.project_root.exists() and not root.metadata_root.exists()
+    sentinel = _sentinel(root.project_root)
+
+    _refused(step, recording, "something else made this")
+
+    assert sentinel.read_bytes() == SENTINEL
+    assert sorted(path.name for path in root.project_root.iterdir()) == ["sentinel"]
+
+
+# --- a removal that has to open directories up ----------------------------------------------
+
+
+def _sweep_one_cell(recording: Recording) -> object:
+    return swept_cells(recording, cells_at(recording, "file-1-done")[:1])
+
+
+@pytest.mark.parametrize("step", [_sweep_one_cell, _discard], ids=["sweep", "discard"])
+def test_a_removal_leaves_the_mode_of_a_directory_a_link_points_to(ext4_volume, step):
+    """A directory whose mode denies its own removal is opened up and removed. A link in
+    it goes with it, and the directory outside the workspace that the link names is not
+    opened up."""
+    recording = recorded(ext4_volume)
+    root = recording.workload.root
+    outside = ext4_volume / "outside"
+    sentinel = _sentinel(outside)
+    os.chmod(outside, 0o555)
+    sealed = root.project_root / "sealed"
+    sealed.mkdir()
+    os.symlink(outside, sealed / "latest")
+    os.chmod(sealed, 0o500)
+
+    step(recording)
+
+    assert not sealed.exists(), "the sealed directory was not removed"
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o555
+    assert sentinel.read_bytes() == SENTINEL
+
+
 # --- a bystander that came to overlap the root ---------------------------------------------
 
 
 @STEPS
+@pytest.mark.parametrize("which", ["project_root", "metadata_root"])
 @pytest.mark.parametrize("linked", [False, True], ids=["moved", "moved-and-linked"])
-def test_a_bystander_moved_inside_the_root_after_recording_is_refused(ext4_volume, step, linked):
+def test_a_bystander_moved_inside_the_root_after_recording_is_refused(ext4_volume, step, linked, which):
     recording = recorded(ext4_volume)
     root = recording.workload.root
     bystander = recording.workload.bystanders[0]
     sentinel = _sentinel(bystander.project_root)
-    inside = root.project_root / "bystander"
+    inside = getattr(root, which) / "bystander"
     os.rename(bystander.project_root, inside)
     if linked:
         os.symlink(inside, bystander.project_root)

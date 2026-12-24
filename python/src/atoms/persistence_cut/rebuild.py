@@ -241,13 +241,19 @@ def create_roots(*roots: Path) -> None:
 def _open_up(root: Path) -> None:
     """Give the owner back the access a removal needs on `root` and every directory under
     it. A durable mode can deny the walk `rmtree` makes: a `set_mode` change to `0` is
-    representable, and a survivor subset can leave a directory at it."""
+    representable, and a survivor subset can leave a directory at it.
+
+    `os.walk` lists a symbolic link to a directory among the directories, and `chmod`
+    follows one, so links are passed over: what a link names is not this tree's."""
     with contextlib.suppress(OSError):
         os.chmod(root, 0o700)
     for parent, directories, _files in os.walk(root):
         for name in directories:
+            path = os.path.join(parent, name)
+            if os.path.islink(path):
+                continue
             with contextlib.suppress(OSError):
-                os.chmod(os.path.join(parent, name), 0o700)
+                os.chmod(path, 0o700)
 
 
 def discard_roots(*roots: Path) -> None:

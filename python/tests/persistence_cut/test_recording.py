@@ -25,6 +25,7 @@ from atoms.persistence_cut import (
     allocate_workspace,
     record,
 )
+from atoms.persistence_cut import workspace as workspace_module
 from atoms.persistence_cut.judge import world_digest
 from atoms.persistence_cut.recorder import (
     BYSTANDER,
@@ -479,6 +480,25 @@ def test_creating_a_bystanders_lock_file_is_lock_traffic(ext4_volume):
     assert lock.is_file(), "the acquisition did not create the bystander's lock file"
 
 
+def test_opening_a_bystanders_existing_file_is_no_mutation(ext4_volume):
+    """`create_or_open` on a file that is there creates nothing."""
+    workspace, root, bystander = _seeded(ext4_volume, "clean")
+    (bystander.project_root / "notes").write_bytes(b"already here")
+
+    def act(backend):
+        fd = backend.open_root(str(bystander.project_root))
+        try:
+            backend.close_fd(backend.create_or_open(fd, "notes", 0o600))
+        finally:
+            backend.close_fd(fd)
+        return publisher.publish(backend, root, bystander, FILES, NEXT, variant="clean")
+
+    recording = _record(_stand_in(workspace, root, bystander, variant="clean", act=act))
+
+    assert recording.error is None
+    assert (bystander.project_root / "notes").read_bytes() == b"already here"
+
+
 def test_a_write_to_a_bystanders_lock_file_is_refused(ext4_volume):
     workspace, root, bystander = _seeded(ext4_volume, "clean")
 
@@ -690,6 +710,21 @@ def test_a_bystander_that_is_the_roots_own_directory_is_refused(ext4_volume):
     _refused_before_the_act(workload_for, "is the root under cut's own")
 
 
+@pytest.mark.parametrize("inner", ["project_root", "metadata_root"])
+def test_a_root_whose_own_directories_are_nested_is_refused(ext4_volume, inner):
+    """A rebuild removes each of the two directories, so neither may hold the other."""
+    workspace, root, bystander = _seeded(ext4_volume, "clean")
+    outer = root.metadata_root if inner == "project_root" else root.project_root
+    nested = outer / "nested"
+    nested.mkdir()
+    directories = {"project_root": outer, "metadata_root": outer, inner: nested}
+
+    def workload_for(act):
+        return Workload("nested", workspace, CutRoot(**directories), (bystander,), act)
+
+    _refused_before_the_act(workload_for, "metadata directory .* lies (inside|around) the root under cut")
+
+
 def test_a_bystander_linked_into_the_root_is_refused(ext4_volume):
     workspace, root, bystander = _seeded(ext4_volume, "clean")
     nested = root.project_root / "nested"
@@ -714,6 +749,44 @@ def test_a_workspace_this_process_did_not_allocate_is_refused(ext4_volume):
         _record(_stand_in(workspace, root, bystander, variant="clean", act=lambda backend: ran.append("ran")))
 
     assert ran == []
+
+
+def test_a_refused_recording_keeps_no_directory_open(ext4_volume, monkeypatch):
+    workspace, root, bystander = _seeded(ext4_volume, "clean")
+    opened: list[int] = []
+    hold = workspace_module._hold
+
+    def noting(directory):
+        found = hold(directory)
+        opened.append(found.descriptor)
+        return found
+
+    monkeypatch.setattr(workspace_module, "_hold", noting)
+    still_open: list[bool] = []
+
+    def act(backend):
+        still_open.extend(os.fstat(descriptor).st_nlink > 0 for descriptor in opened)
+
+    with pytest.raises(RecordingRefused, match="committed no transaction"):
+        _record(_stand_in(workspace, root, bystander, variant="clean", act=act))
+
+    assert still_open == [True, True], "the root's directories were not held during the act"
+    for descriptor in opened:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+    assert held_directories(workspace) == {}
+
+
+def test_a_refused_recording_leaves_an_earlier_one_of_the_same_root_held(ext4_volume):
+    workspace, root, bystander = _seeded(ext4_volume, "clean")
+    _record(_stand_in(workspace, root, bystander, variant="clean"))
+    held = held_directories(workspace)
+
+    with pytest.raises(RecordingRefused, match="committed no transaction"):
+        _record(_stand_in(workspace, root, bystander, variant="clean", act=lambda backend: None))
+
+    assert held_directories(workspace) == held and set(held) == {root.project_root, root.metadata_root}
+    assert workspace.discard() == (bystander.project_root, bystander.metadata_root)
 
 
 # --- the patcher and the arguments ---------------------------------------------------

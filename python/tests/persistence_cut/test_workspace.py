@@ -16,7 +16,7 @@ from atoms.persistence_cut.workspace import (
     MARKER_NAME,
     DirectoryIdentity,
     held_directories,
-    hold_directories,
+    open_directories,
     verify_workspace,
 )
 
@@ -184,7 +184,7 @@ def test_a_refused_hold_keeps_no_directory_open(ext4_volume, monkeypatch):
     monkeypatch.setattr(workspace_module, "_hold", noting)
 
     with pytest.raises(WorkspaceRefused, match="metadata is not the directory"):
-        hold_directories(workspace, held)
+        open_directories(held)
 
     assert len(opened) == 2
     for descriptor in opened:

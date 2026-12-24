@@ -37,7 +37,9 @@ from atoms.persistence_cut.workspace import (
     WorkspaceRefused,
     confined_directory,
     hold_directories,
+    open_directories,
     overlap,
+    release_directories,
     verify_workspace,
 )
 
@@ -120,7 +122,7 @@ def _check_placement(workload: Workload) -> tuple[DirectoryIdentity, DirectoryId
     """The identities of the root's two directories, once the workload is placed as
     confinement requires: the workspace is the one this process allocated, both
     directories lie strictly inside it with no symbolic link on the way, and every
-    bystander directory is disjoint from both."""
+    bystander directory is disjoint from both, as they are from each other."""
     workspace, root = workload.workspace, workload.root
     verify_workspace(workspace)
     try:
@@ -130,6 +132,10 @@ def _check_placement(workload: Workload) -> tuple[DirectoryIdentity, DirectoryId
         )
     except WorkspaceRefused as refused:
         raise RecordingRefused(f"the root under cut is not confined: {refused}") from refused
+    # A rebuild removes and re-creates each directory by itself, so neither may hold the other.
+    fault = overlap(os.path.realpath(root.project_root), os.path.realpath(root.metadata_root))
+    if fault is not None:
+        raise RecordingRefused(f"metadata directory {root.metadata_root} {fault} {root.project_root}")
     for bystander in workload.bystanders:
         for theirs in (bystander.project_root, bystander.metadata_root):
             for ours in (root.project_root, root.metadata_root):
@@ -230,15 +236,16 @@ def record(
     anything is patched, leaves the patcher alone.
 
     Raises `WorkspaceRefused` when the workload's workspace is not the directory this
-    process allocated, and `RecordingRefused`, before the act runs, when the root under
-    cut does not lie strictly inside that workspace, is reached through a symbolic
-    link, or overlaps a bystander. After the act, and before its result is handed back,
-    raises `RecordingRefused` when a bystander received a mutation other than its own
-    capability probing and the creation of its lock file, anything outside every
-    declared root was mutated through the backend, a store other than the root's
-    committed, the act committed no transaction or several, or the effect `fail_effect`
-    names was never reached. The act's own error, if it raised one, is that refusal's
-    cause. Raises `ValueError` when two of the act's stages would take one name, as two
+    process allocated, or when the act left another directory where one of the root's two
+    was. Raises `RecordingRefused`, before the act runs, when the root under cut does not
+    lie strictly inside that workspace, is reached through a symbolic link, or overlaps a
+    bystander, or when one of its two directories holds the other. After the act, and
+    before its result is handed back, raises `RecordingRefused` when a bystander received
+    a mutation other than its own capability probing and the creation of its lock file,
+    anything outside every declared root was mutated through the backend, a store other
+    than the root's committed, the act committed no transaction or several, or the effect
+    `fail_effect` names was never reached. The act's own error, if it raised one, is that
+    refusal's cause. Raises `ValueError` when two of the act's stages would take one name, as two
     store commits with one label would.
 
     `fail_effect` is the ordinal, counted from 0 in `Recording.effects`' order, of one
@@ -250,9 +257,44 @@ def record(
     """
     if fail_effect is not None and fail_effect < 0:
         raise ValueError(f"fail_effect counts the act's effects from 0, not {fail_effect}")
-    root = workload.root
     identities = _check_placement(workload)
+    # Held from before the act: a directory the act removes cannot then pass its inode on
+    # to another one made at its path.
+    opened = open_directories(
+        {workload.root.project_root: identities[0], workload.root.metadata_root: identities[1]},
+        bystanders=[
+            directory
+            for member in workload.bystanders
+            for directory in (member.project_root, member.metadata_root)
+        ],
+    )
+    try:
+        recording = _record_held(
+            workload,
+            identities,
+            backend=backend,
+            patcher=patcher,
+            fail_effect=fail_effect,
+            sabotage=sabotage,
+        )
+        hold_directories(workload.workspace, opened)
+    except BaseException:
+        release_directories(opened)
+        raise
+    return recording
 
+
+def _record_held(
+    workload: Workload,
+    identities: tuple[DirectoryIdentity, DirectoryIdentity],
+    *,
+    backend: Backend,
+    patcher: Patcher,
+    fail_effect: int | None,
+    sabotage: Sabotage | None,
+) -> Recording:
+    """`record` once the placement holds and the root's directories are held open."""
+    root = workload.root
     stream = Stream()
     foreign_commits: list[tuple[str, str | None]] = []
     failed: list[str] = []
@@ -320,15 +362,6 @@ def record(
 
     if sabotage is not None:
         audit_sabotage(stream, sabotage)
-    hold_directories(
-        workload.workspace,
-        {root.project_root: identities[0], root.metadata_root: identities[1]},
-        bystanders=[
-            directory
-            for member in workload.bystanders
-            for directory in (member.project_root, member.metadata_root)
-        ],
-    )
     return Recording(
         workload=workload,
         stream=stream,

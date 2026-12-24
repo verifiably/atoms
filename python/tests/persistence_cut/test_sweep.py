@@ -4,11 +4,13 @@ state that could not be observed does to it."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import importlib
 import json
 import os
 import tempfile
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +38,12 @@ from atoms.persistence_cut import (
 from atoms.persistence_cut.judge import CellResult, hook_outcome
 from atoms.persistence_cut.sabotage import Sabotage
 from atoms.persistence_cut.state import durable_state
-from atoms.persistence_cut.sweep import check_recording, in_place_roots, sweep_cells
+from atoms.persistence_cut.sweep import (
+    ConsumerDisagreement,
+    check_recording,
+    in_place_roots,
+    sweep_cells,
+)
 from atoms.store.errors import MetadataStoreInvalid
 from tests.fs_support import ext4_volume_or_skip_reason
 from tests.persistence_cut import publisher
@@ -297,6 +304,22 @@ def test_the_report_serialises_to_json(clean_sweep):
     assert document["unobserved"] == []
 
 
+def test_a_report_of_values_that_cannot_be_copied_serialises(clean_sweep):
+    """A consumer's values are its own: one that holds a lock is written by its `repr`."""
+    position = Position(cut=3, survivors=frozenset(), stage="prepared", decided=False, identity=None)
+    held = threading.Lock()
+    report = dataclasses.replace(
+        clean_sweep.report, consumer_disagreements=(ConsumerDisagreement(position, held, None),)
+    )
+
+    document = json.loads(json.dumps(report.to_json()))
+
+    assert [(entry["expected"], entry["observed"]) for entry in document["consumer_disagreements"]] == [
+        (repr(held), "None")
+    ]
+    assert document["cells"] == report.cells
+
+
 # --- what a no-record state owes ---------------------------------------------------------
 
 
@@ -487,6 +510,66 @@ def test_a_second_pass_change_is_reported(volume):
     assert len(report.second_pass_violations) == 1
     assert "'changed'" in report.second_pass_violations[0]
     assert report.consumer_disagreements == ()
+    assert report.verdict == "violation"
+
+
+def test_a_second_entry_that_halts_for_another_reason_is_a_second_pass_violation(volume):
+    recording = recorded(volume)
+    cell, corrupt = _halting_cell(recording)
+    calls: list[int] = []
+
+    def another_reason(root: CutRoot) -> str | None:
+        calls.append(len(calls))
+        try:
+            return publisher.read_pointer(root)
+        except TransactionHalted as halted:
+            if len(calls) == 1:
+                raise
+            raise TransactionHalted("another reason") from halted
+
+    report = swept_cells(recording, (cell,), observe=another_reason, after_rebuild=corrupt)
+
+    assert len(calls) == 2
+    assert len(report.second_pass_violations) == 1
+    assert "another reason" in report.second_pass_violations[0]
+    assert report.verdict == "violation"
+
+
+def test_a_second_entry_that_moves_the_world_is_a_second_pass_violation(volume):
+    """The second entry observes the first one's value and leaves the store as it was; only
+    the world shows what it did."""
+    recording = recorded(volume)
+    cell = cells_at(recording, "file-1-done")[0]
+    calls: list[int] = []
+
+    def leaving_a_file(root: CutRoot) -> str | None:
+        calls.append(len(calls))
+        value = publisher.read_pointer(root)
+        if len(calls) == 2:
+            (root.project_root / "left-by-the-second-entry").write_bytes(b"")
+        return value
+
+    report = swept_cells(recording, (cell,), observe=leaving_a_file)
+
+    assert len(calls) == 2
+    assert len(report.second_pass_violations) == 1
+    assert "moved the world" in report.second_pass_violations[0]
+    assert report.verdict == "violation"
+
+
+def test_a_state_without_a_record_filed_after_prepared_is_a_side_failure(volume):
+    recording = recorded(volume)
+    prepared = stage_position(recording, "prepared")
+    cell = cells_at(recording, "lease-acquired")[0]
+    misfiled = dataclasses.replace(
+        cell, positions=(dataclasses.replace(cell.positions[0], cut=prepared),)
+    )
+
+    report = swept_cells(recording, (misfiled,))
+
+    assert len(report.side_assertion_failures) == 1
+    assert "holds no record of the act" in report.side_assertion_failures[0]
+    assert "at or after" in report.side_assertion_failures[0]
     assert report.verdict == "violation"
 
 
