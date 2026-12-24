@@ -40,6 +40,7 @@ from atoms.persistence_cut.stream import (
     DB_FAMILY,
     Barrier,
     Commit,
+    LockCall,
     ModelInode,
     Mutation,
     Stream,
@@ -60,6 +61,11 @@ class RecordingCutBackend:
     def __init__(self, inner, stream: Stream) -> None:
         self._inner = inner
         self._stream = stream
+
+    @property
+    def stream(self) -> Stream:
+        """The stream this recorder appends to."""
+        return self._stream
 
     # --- identity and bookkeeping -------------------------------------------------
     def _register_identity(
@@ -437,6 +443,12 @@ class RootUnderCutBackend:
 
     Violations are collected, not raised: the act runs to its end as it would without the
     recorder, and whoever recorded it refuses the recording afterwards.
+
+    The root under cut's own lock traffic is noted beside the stream, in
+    `Stream.lock_calls`, never in it: each `lock_exclusive` on a descriptor opened at the
+    lock file directly beneath the root's metadata directory, and the close of every such
+    descriptor, with the number of events recorded by then. `root` is given as the
+    project directory, then the metadata directory, as each bystander is.
     """
 
     def __init__(
@@ -456,6 +468,11 @@ class RootUnderCutBackend:
         )
         self._origins: dict[int, Origin] = {}
         self.violations: list[str] = []
+        # The root under cut's lock, and each descriptor now open on it by the number of
+        # its opening.
+        self._root_lock = os.path.join(self._root[1], _LOCK_FILE)
+        self._lock_descriptors: dict[int, int] = {}
+        self._lock_openings = 0
 
     # --- origins ---------------------------------------------------------------------
     def origin(self, fd: int) -> Origin:
@@ -495,7 +512,18 @@ class RootUnderCutBackend:
         if origin.owner == ROOT and not recorded:
             origin = Origin(UNDECLARED, origin.path)
         self._origins[fd] = origin
+        if origin.owner == ROOT and origin.path == self._root_lock:
+            self._lock_openings += 1
+            self._lock_descriptors[fd] = self._lock_openings
         return fd
+
+    def _note_lock_call(self, call: str, fd: int) -> None:
+        """Note `call` beside the stream when `fd` is on the root under cut's lock."""
+        descriptor = self._lock_descriptors.get(fd)
+        if descriptor is None:
+            return
+        stream = self._recorder.stream
+        stream.lock_calls.append(LockCall(len(stream.events), call, descriptor))
 
     def _open_beneath(self, method: str, parent_fd: int, name: str, **options) -> int:
         """A pure open: routed by where the opened object lies."""
@@ -539,12 +567,15 @@ class RootUnderCutBackend:
     # --- locks and closes ------------------------------------------------------------
     def lock_exclusive(self, fd: int) -> None:
         self._serving(self.origin(fd)).lock_exclusive(fd)
+        self._note_lock_call("lock_exclusive", fd)
 
     def try_lock_exclusive(self, fd: int) -> bool:
         return self._serving(self.origin(fd)).try_lock_exclusive(fd)
 
     def close_fd(self, fd: int) -> None:
         self._serving(self.origin(fd)).close_fd(fd)
+        self._note_lock_call("close_fd", fd)
+        self._lock_descriptors.pop(fd, None)
         self._origins.pop(fd, None)
 
     def detach_fd(self, fd: int) -> None:

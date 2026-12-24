@@ -87,10 +87,10 @@ def test_an_absent_approved_directory_freezes_a_node_missing_halt(
     from functools import partial
 
     from atoms.core.assembly import AssemblyFindingKind, AssemblyHaltReason
-    from atoms.persistence_cut.cells import enumerate_cells
     from atoms.persistence_cut.judge import run_cell
     from atoms.persistence_cut.projection import inspect
     from atoms.persistence_cut.rebuild import discard_roots
+    from atoms.persistence_cut.sweep import enumerate_cells
     from tests.persistence_cut.synthetic import cell_roots, enter_lease
 
     def remove_approved_directory(project: Path) -> None:

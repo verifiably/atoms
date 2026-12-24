@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Protocol
 
 from atoms.core.canonical import from_canonical_json
-from atoms.core.effects import variant_name
+from atoms.core.effects import Effect, variant_name
 from atoms.fs.backend import Backend
 from atoms.persistence_cut.judge import world_digest
 from atoms.persistence_cut.recorder import (
@@ -27,6 +27,7 @@ from atoms.persistence_cut.recorder import (
     snapshot_seed,
 )
 from atoms.persistence_cut.sabotage import Sabotage, audit_sabotage, install_sabotage
+from atoms.persistence_cut.stages import Stage, decision_position, derive_stages
 from atoms.persistence_cut.stream import Commit, Seed, Stream
 from atoms.persistence_cut.workspace import (
     DirectoryIdentity,
@@ -86,19 +87,25 @@ class Recording:
     """One recorded act.
 
     `stream` holds the root under cut's traffic alone. `txid` is the one transaction
-    record the act's `prepared` commit added. `effect_kinds` names the kinds of effect
-    in that transaction. `result` is what the act returned and `error` what it raised
-    (one of them is `None`). `root_identities` are the identities of the root's project
-    and metadata directories, held from before the act. `seed_digest` and `final_digest`
-    are the live world's digest immediately before and after the act, the database
-    family left out.
+    record the act's `prepared` commit added. `effects` are that transaction's effects,
+    in order, and `effect_kinds` names their kinds. `stages` are the act's named stages in
+    the order it passed them: its store commits, and the marks derived from the stream.
+    `decision_position` is the first cut at which the `committed` commit is durable, or
+    `None` for an act that never decided. `result` is what the act returned and `error`
+    what it raised (one of them is `None`). `root_identities` are the identities of the
+    root's project and metadata directories, held from before the act. `seed_digest` and
+    `final_digest` are the live world's digest immediately before and after the act, the
+    database family left out.
     """
 
     workload: Workload
     stream: Stream
     txid: str
     first_cut: int
+    effects: tuple[Effect, ...]
     effect_kinds: frozenset[str]
+    stages: tuple[Stage, ...]
+    decision_position: int | None
     result: object
     error: Exception | None
     root_identities: tuple[DirectoryIdentity, DirectoryIdentity]
@@ -206,7 +213,8 @@ def record(
     capability probing and the creation of its lock file, anything outside every
     declared root was mutated through the backend, a store other than the root's
     committed, or the act committed no transaction or several. The act's own error, if
-    it raised one, is that refusal's cause.
+    it raised one, is that refusal's cause. Raises `ValueError` when two of the act's
+    stages would take one name, as two store commits with one label would.
 
     `fail_effect` is not implemented yet. `sabotage` installs one falsification arm for
     this recording and audits it on the way out.
@@ -273,6 +281,8 @@ def record(
         reasons = [*refusals, found] if isinstance(found, str) else refusals
         raise RecordingRefused(f"{workload.name}: " + "; ".join(reasons)) from error
     txid, spec_json = found  # the one record the act's `prepared` commit added
+    effects = tuple(from_canonical_json(spec_json).effects)
+    stages = derive_stages(stream, txid)
 
     if sabotage is not None:
         audit_sabotage(stream, sabotage)
@@ -285,7 +295,10 @@ def record(
         stream=stream,
         txid=txid,
         first_cut=FIRST_CUT,
-        effect_kinds=frozenset(variant_name(effect) for effect in from_canonical_json(spec_json).effects),
+        effects=effects,
+        effect_kinds=frozenset(variant_name(effect) for effect in effects),
+        stages=stages,
+        decision_position=decision_position(stages),
         result=result,
         error=error,
         root_identities=identities,

@@ -182,7 +182,7 @@ def test_named_tuples_is_empty_on_a_non_move_scenario(persistence_recording):
 
 
 def test_enumeration_counts_and_reports_skips_by_reason(persistence_recording):
-    from atoms.persistence_cut.cells import enumerate_cells
+    from atoms.persistence_cut.sweep import enumerate_cells
 
     stream = persistence_recording("minimal-create")
     cells, accounting = enumerate_cells(stream)
@@ -206,11 +206,12 @@ def test_the_pending_cap_fails_loud(persistence_recording):
     """
     import pytest
 
-    from atoms.persistence_cut.cells import PendingCapExceeded, enumerate_cells
+    from atoms.persistence_cut.cells import PendingCapExceeded
+    from atoms.persistence_cut.sweep import CutPolicy, enumerate_cells
 
     stream = persistence_recording("corpus-write")
     with pytest.raises(PendingCapExceeded):
-        enumerate_cells(stream, pending_cap=3)
+        enumerate_cells(stream, policy=CutPolicy(pending_cap=3))
 
 
 _RECORDABLE_SCENARIOS = [
@@ -235,7 +236,7 @@ def test_the_default_cap_holds_across_every_recordable_scenario(
     scenario's `seed_world` needs its own fresh project root, not a second scenario's
     leftover tree from `coordinator_on`.
     """
-    from atoms.persistence_cut.cells import enumerate_cells
+    from atoms.persistence_cut.sweep import enumerate_cells
 
     stream = persistence_recording(name, caught=caught)
     _, accounting = enumerate_cells(stream)
@@ -271,9 +272,9 @@ def test_a_mode_change_tears_and_the_zero_mode_path_still_reconstructs(
     import os
     import stat
 
-    from atoms.persistence_cut.cells import enumerate_cells
     from atoms.persistence_cut.rebuild import reconstruct, resolve
     from atoms.persistence_cut.stream import Mutation
+    from atoms.persistence_cut.sweep import enumerate_cells
 
     stream = persistence_recording("minimal-mkdir")
     changes = {

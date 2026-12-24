@@ -44,13 +44,21 @@ def test_the_persistence_cut_package_exports_the_approved_public_names():
     from atoms import persistence_cut
 
     assert persistence_cut.__all__ == [
+        "Cell",
+        "CutPolicy",
         "CutRoot",
+        "PendingCapExceeded",
+        "Position",
+        "PositionIdentity",
         "Recording",
         "RecordingRefused",
+        "Stage",
+        "SweepAccounting",
         "Workload",
         "Workspace",
         "WorkspaceRefused",
         "allocate_workspace",
+        "enumerate_cells",
         "record",
     ]
     missing = [name for name in persistence_cut.__all__ if not hasattr(persistence_cut, name)]

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import itertools
+import math
 from dataclasses import dataclass
 from typing import cast
 
+from atoms.persistence_cut.stages import Position, PositionLabels
 from atoms.persistence_cut.state import (
     Skip,
     WorldState,
@@ -102,7 +105,7 @@ def _tree_digest(tree: WorldTree) -> str:
 
 
 class PendingCapExceeded(Exception):
-    """A cut's pending *transactional* key count exceeded `enumerate_cells`'s
+    """A cut's pending *transactional* key count exceeded `survivor_product`'s
     `pending_cap` -- loud, never sampled: "a cap breach means the model
     or the engine changed, and the matrix must say so.\""""
 
@@ -111,11 +114,17 @@ class PendingCapExceeded(Exception):
 class Cell:
     """One reconstructible world at a cut: the chosen pending-key subset (the
     transactional combo plus whichever probe-noise keys folded in) and the
-    `WorldState` `apply_survivors`' own engine built from it."""
+    `WorldState` `apply_survivors`' own engine built from it.
+
+    `positions` is every cut and survivor subset the enumeration found this world at, in
+    the order it met them; `cut` and `survivors` are those of the first. A cell built
+    outside the enumeration, to name one tuple, has none.
+    """
 
     cut: int
     survivors: frozenset[UnitKey]
     state: WorldState
+    positions: tuple[Position, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -125,12 +134,20 @@ class SweepAccounting:
     reason, and `probe_folded` -- the total count of probe-noise keys folded into a
     *kept* cell across the whole sweep (summed, not deduplicated: a probe-noise key
     folded into ten different cells counts ten times), evidence that probe-noise
-    reclamation actually ran rather than merely being declared."""
+    reclamation actually ran rather than merely being declared.
+
+    `positions_covered` is the number of positions kept over all cells: every survivor
+    subset that rebuilt to a world, whether that world was new or already held, so it is
+    `cells + deduped`. `left_out` counts, by the stage durable at the cut, the survivor
+    subsets a boundary policy did not attempt; it is empty when nothing was left out.
+    """
 
     cells: int
     deduped: int
     skips: dict[str, int]
     probe_folded: int
+    positions_covered: int
+    left_out: dict[str, int]
 
 
 def _fold(
@@ -173,8 +190,18 @@ def _fold(
     return None, frozenset(accepted)
 
 
-def enumerate_cells(
-    stream: Stream, *, pending_cap: int = 12
+def _boundary_sizes(pending: int) -> list[int]:
+    """The subset sizes of the boundary family over `pending` keys: none, each alone,
+    each absent, all."""
+    return sorted({0, 1, pending - 1, pending} & set(range(pending + 1)))
+
+
+def survivor_product(
+    stream: Stream,
+    *,
+    pending_cap: int = 12,
+    labels: PositionLabels | None = None,
+    boundary: bool = False,
 ) -> tuple[tuple[Cell, ...], SweepAccounting]:
     """Every reconstructible cell of `stream`, materialized (erratum 2 -- a pair, never
     an iterator): walk every cut index (the specification "an index into the recorded
@@ -199,19 +226,35 @@ def enumerate_cells(
     keeps pending sets small" read as being about the engine's *own* transactional
     surface, not capability-probing scratch.
 
-    Identical `(tree digest, backup_id)` worlds dedupe -- expected and common, since
-    many adjacent cuts share the same durable base and the same transactional
-    powerset.
+    Identical `(tree digest, backup_id)` worlds are one cell -- expected and common,
+    since many adjacent cuts share the same durable base and the same transactional
+    powerset. The cell keeps every position that reached it, so a state first produced
+    before the decision and met again after it is seen from both sides.
+
+    A bare stream, given without `labels`, is walked from cut 0 and its positions carry
+    no stage and no identity. With the `labels` of a recording the walk starts at the
+    recording's first cut and every position is labelled. `boundary` narrows the cuts
+    before the act's `prepared` commit, and only those, to four families of survivor
+    subsets -- none, all, each key alone, each key absent -- with no cap there, and
+    counts what that left out in `SweepAccounting.left_out`; from `prepared` on the full
+    powerset runs under the cap either way. A bare stream has no such commit, so
+    `boundary` without `labels` raises `ValueError`.
     """
+    if boundary and labels is None:
+        raise ValueError(
+            "the boundary family is bounded by a recording's prepared commit; a bare stream has none"
+        )
     probe_tokens, token_parents = probe_classification(stream)
 
     cells: list[Cell] = []
-    seen: set[tuple[str, int | None]] = set()
+    positions: list[list[Position]] = []
+    seen: dict[tuple[str, int | None], int] = {}
     deduped = 0
     skips: dict[str, int] = {}
     probe_folded = 0
+    left_out: dict[str, int] = {}
 
-    for cut in range(len(stream.events) + 1):
+    for cut in range(0 if labels is None else labels.first_cut, len(stream.events) + 1):
         pending = pending_keys_at(stream, cut)
         transactional = tuple(
             sorted(
@@ -222,14 +265,22 @@ def enumerate_cells(
         probe_keys = frozenset(
             key for key in pending if is_probe_noise(key, probe_tokens, token_parents)
         )
-        if len(transactional) > pending_cap:
-            raise PendingCapExceeded(
-                f"cut {cut}: {len(transactional)} pending transactional keys exceeds "
-                f"pending_cap={pending_cap}"
-            )
+        if boundary and labels is not None and cut < labels.record_cut:
+            sizes = _boundary_sizes(len(transactional))
+            omitted = 2 ** len(transactional) - sum(math.comb(len(transactional), size) for size in sizes)
+            if omitted:
+                window, _since = labels.stage_at(cut)
+                left_out[window] = left_out.get(window, 0) + omitted
+        else:
+            if len(transactional) > pending_cap:
+                raise PendingCapExceeded(
+                    f"cut {cut}: {len(transactional)} pending transactional keys exceeds "
+                    f"pending_cap={pending_cap}"
+                )
+            sizes = list(range(len(transactional) + 1))
         base = durable_state(stream, cut)
         positioned = pending_with_positions(stream, cut)
-        for size in range(len(transactional) + 1):
+        for size in sizes:
             for combo in itertools.combinations(transactional, size):
                 mandatory = frozenset(combo)
                 reason, accepted = _fold(stream, base, positioned, mandatory, probe_keys)
@@ -241,16 +292,32 @@ def enumerate_cells(
                 if isinstance(result, Skip):
                     skips[result.reason] = skips.get(result.reason, 0) + 1
                     continue
+                kept = cast("frozenset[UnitKey]", survivors)
+                position = (
+                    Position(cut, kept, None, False, None)
+                    if labels is None
+                    else labels.label(cut, kept, combo, transactional)
+                )
                 dedupe_key = (_tree_digest(result.tree), result.backup_id)
-                if dedupe_key in seen:
+                held = seen.get(dedupe_key)
+                if held is not None:
                     deduped += 1
+                    positions[held].append(position)
                     continue
-                seen.add(dedupe_key)
+                seen[dedupe_key] = len(cells)
                 probe_folded += len(accepted)
-                cells.append(Cell(cut, cast("frozenset[UnitKey]", survivors), result))
+                cells.append(Cell(cut, kept, result))
+                positions.append([position])
 
-    return tuple(cells), SweepAccounting(
-        cells=len(cells), deduped=deduped, skips=skips, probe_folded=probe_folded
+    return tuple(
+        dataclasses.replace(cell, positions=tuple(found)) for cell, found in zip(cells, positions, strict=True)
+    ), SweepAccounting(
+        cells=len(cells),
+        deduped=deduped,
+        skips=skips,
+        probe_folded=probe_folded,
+        positions_covered=sum(len(found) for found in positions),
+        left_out=left_out,
     )
 
 
@@ -378,7 +445,7 @@ def complete_named_cell(cell: Cell, stream: Stream) -> Cell:
 
     So the entry topology is left exactly as the tuple names it -- no other `entry` key
     is ever folded in, since that is precisely what distinguishes the two tuples -- and
-    every non-`entry` pending key, plus the probe-noise keys `enumerate_cells` folds
+    every non-`entry` pending key, plus the probe-noise keys `survivor_product` folds
     anyway, is offered to the same `_fold` pass the sweep uses. Two survivor
     vocabularies, one physical cell, one applicability engine.
 

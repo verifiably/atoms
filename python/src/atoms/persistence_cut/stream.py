@@ -65,6 +65,22 @@ class Commit:
 Event = Seed | Mutation | Barrier | Commit
 
 
+@dataclass(frozen=True)
+class LockCall:
+    """One call on the project lock of the root under cut, noted beside the stream.
+
+    It is not an event: it takes no index, so no cut, offset or count moves with it.
+    `position` is the number of events the stream held when the call returned, which is
+    the first cut at which the call lies in the past. `descriptor` numbers the opening of
+    the lock file the call went through, so two descriptors on the one lock file are told
+    apart and a hold ends where its own descriptor is closed.
+    """
+
+    position: int
+    call: str  # "lock_exclusive" | "close_fd"
+    descriptor: int
+
+
 class Stream:
     """Recorded events, SQLite backups, and the live model tree that grounds them."""
 
@@ -108,6 +124,11 @@ class Stream:
 
         # Keys touched by a Mutation and not yet covered by a Barrier.
         self.pending: dict[tuple, Unit] = {}
+
+        # Every `lock_exclusive` on, and every close of, a descriptor on the root under
+        # cut's project lock, in call order (`RootUnderCutBackend`). A recording's lease
+        # marks are read from it. A scenario recorded without that backend notes none.
+        self.lock_calls: list[LockCall] = []
 
         # The seed overlay `durable_state` folds from first: the root
         # token for each labelled root ("project"/"metadata"), the seed-era entry map,

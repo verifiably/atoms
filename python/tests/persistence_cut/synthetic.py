@@ -23,7 +23,6 @@ from atoms.fs.platform import select_backend
 from atoms.persistence_cut.cells import (
     Cell,
     complete_named_cell,
-    enumerate_cells,
     named_tuples,
 )
 from atoms.persistence_cut.judge import CellResult, Refused, run_cell, world_digest
@@ -49,6 +48,7 @@ from atoms.persistence_cut.sabotage import (
 )
 from atoms.persistence_cut.state import Skip, apply_survivors, durable_state, maximal_survivors
 from atoms.persistence_cut.stream import Commit, Mutation, Seed, Stream, Unit
+from atoms.persistence_cut.sweep import enumerate_cells
 
 # --- top-level recording -----------------------------------------------------------
 
