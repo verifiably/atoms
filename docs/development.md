@@ -13,8 +13,9 @@ git config core.hooksPath .githooks
 ```
 
 The package lives under `python/src/atoms/` with strict downward dependency layers
-(`coordinator -> {store, chain, fs, core}` and `{store, chain, fs} -> core`), accompanied by the
-QEMU crash-certification harness under `python/tools/certify/`:
+(`persistence_cut -> coordinator -> {store, chain, fs, core}` and `{store, chain, fs} -> core`;
+`persistence_cut` also uses the layers beneath `coordinator`), accompanied by the QEMU
+crash-certification harness under `python/tools/certify/`:
 
 | Path | Responsibility |
 |---|---|
@@ -23,9 +24,10 @@ QEMU crash-certification harness under `python/tools/certify/`:
 | `python/src/atoms/store/` | SQLite 3 WAL metadata store connection and pragma enforcement (`connection.py`), `SCHEMA_VERSION = 3` DDL (`schema.py`), typed row models (`records.py`: `StoredRecord`, `EffectJournalState`, `RootLifecycleRow`, `RootOperationRow`, `AssemblyHalt`), content-addressed preimage storage (`blobs.py`), and per-txid workspace management (`workspace.py`: `create_workspace`, `reopen_workspace`, `list_workspaces`, `remove_workspace`, `Workspace`). |
 | `python/src/atoms/chain/` | Project-local `.#~chain/` entry schemas (`model.py`), canonical reader (`read.py`), staged atomic publication (`append.py`), and chain validation/inspection (`inspect.py`). |
 | `python/src/atoms/coordinator/` | Lease wrapper (`lease.py`), project/recovery/creation lease context managers (`root.py`), root lifecycle helpers (`lifecycle.py`), private copy/fork orchestration (`_copy.py`), admission (`admission.py`: `admit`), coherent initial-surface capture (`capture.py`), SQLite preparation (`prepare.py`), forward effect execution and rollback (`execute.py`: `apply_effects`), postimage verification and commit finalization (`commit.py`: `verify_prepared_postimages`, `finalize_commit`), crash recovery (`recover.py`: `resolve`, `run_plan`), state transitions (`transitions.py`), and public entry points (`commands.py`). |
+| `python/src/atoms/persistence_cut/` | Persistence-cut model, inert unless imported: the recorded event stream (`stream.py`), backend and store-commit recorder (`recorder.py`), durable world at a cut (`state.py`), survivor enumeration (`cells.py`), on-disk rebuild (`rebuild.py`), store and chain read-back (`projection.py`), per-cell judgment (`judge.py`), and falsification arms (`sabotage.py`). |
 | `python/tools/certify/` | QEMU/KVM `dm-log-writes` power-cut recording, prefix replay harness, self-check suite (`self_check.py`), and canonical JSON evidence writer (`record.py`). |
 | `python/tools/check_doc_links.py` | Markdown relative-link and heading-anchor verifier run by `just check-hygiene` and CI. |
-| `python/tests/` | Pytest suites covering unit, property, and integration tests. Coordinator and store suites live in `coordinator/` and `store/`, with their builders and subprocess entry points under `fixtures/`. |
+| `python/tests/` | Pytest suites covering unit, property, and integration tests. Coordinator, store and persistence-cut suites live in `coordinator/`, `store/` and `persistence_cut/`, with their builders and subprocess entry points under `fixtures/`. |
 
 ## Gates and test policy
 
@@ -39,7 +41,7 @@ or run in hosted CI:
 | `just check-hygiene` | Runs `python3 tools/ops-check`, `python3 tools/ops-docs check`, `tasks check`, and `python3 python/tools/check_doc_links.py`. | Always runs (mandatory on every `pre-commit` and `pre-push`). |
 | `just test-one <pytest args>` | Runs `pytest` on focused files, tests, or `-k` expressions (paths relative to `python/`, e.g. `just test-one tests/test_compiler_structure.py`). | Always runs; primary inner-loop verification command. |
 | `just check-code` | Runs `ruff check` and `pyright` inside `python/`. | Always runs (on every `pre-commit` and `pre-push`, and in `just check`). |
-| `just test-fast` | Runs `pytest --testmon` across xdist workers sized by `host-budget run`, excluding the three long subprocess suites (`tests/coordinator/test_coordinator_kill_matrix.py`, `tests/test_persistence_cut_matrix.py`, `tests/test_exerciser.py`). | Broad target; force with `TT_FORCE=1 just test-fast`. |
+| `just test-fast` | Runs `pytest --testmon` across xdist workers sized by `host-budget run`, excluding the three long subprocess suites (`tests/coordinator/test_coordinator_kill_matrix.py`, `tests/persistence_cut/test_synthetic_matrix.py`, `tests/test_exerciser.py`). | Broad target; force with `TT_FORCE=1 just test-fast`. |
 | `just test` / `just test-full` | Runs the complete pytest suite across `xdist` workers sized by `host-budget run` (`-n auto --dist worksteal`). | `just test` obeys `.tt.toml`; `just test-full [pytest args]` forces the full suite unconditionally. |
 | `just docs` | Runs `python3 tools/ops-docs write` to regenerate the `ops:identity` and `ops:family` regions in `README.md` and `AGENTS.md` from `identity.toml` and `tools/family.toml`. | Always runs when invoked. |
 

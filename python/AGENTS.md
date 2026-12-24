@@ -42,8 +42,8 @@ and `host-budget run`); never call `pytest`, `ruff`, or `pyright` directly.
 - `src/atoms/` — PEP 420 native namespace (`core`, `fs`, `store`, `chain`, `coordinator`,
   `persistence_cut`). `store` uses SQLite 3 WAL (`SCHEMA_VERSION = 4`);
   `coordinator/commands.py` is the public surface.
-- `tests/` — pytest suite (`chain/`, `coordinator/`, `core/`, `store/`, `fixtures/`, plus
-  top-level architecture, conformance, and crash-model suites).
+- `tests/` — pytest suite (`chain/`, `coordinator/`, `core/`, `persistence_cut/`, `store/`,
+  `fixtures/`, plus top-level architecture, conformance, and crash-model suites).
 - `tools/` — `certify/` (QEMU power-cut harness) and `check_doc_links.py`.
 - `pyproject.toml`, `uv.lock` — Hatchling build, pytest/ruff/pyright config, and lockfile.
 
@@ -53,13 +53,20 @@ and `host-budget run`); never call `pytest`, `ruff`, or `pyright` directly.
   declares `import-namespaces = ["atoms"]` and `import-names` for the six subpackages).
   Keep `py.typed` markers in subpackages intact (`tests/test_packaging.py`).
 - **Strict layers and facade boundary.** Dependencies point downward only
-  (`coordinator -> {store, chain, fs, core}`; `{store, chain} -> {fs, core}`;
-  `fs -> core`; `chain` never imports `coordinator` or `store`, and `core` stays pure and
-  never imports `fs`). Mutating `os.*` calls and descriptor closes stay inside
-  `fs/audit.py`, `fs/linux.py`, and `fs/syscalls/`; only `fs/platform.py` constructs
-  `LinuxBackend`, and only `coordinator/root.py` constructs `AuditedBackend` and calls
-  production `bind` with `CERTIFIED_ALLOWLIST` (`tests/test_fs_architecture.py`,
-  `tests/core/recovery/test_recovery_architecture.py`).
+  (`persistence_cut -> {coordinator, store, chain, fs, core}`;
+  `coordinator -> {store, chain, fs, core}`; `{store, chain} -> {fs, core}`;
+  `fs -> core`; no layer imports `persistence_cut`, `chain` never imports `coordinator` or
+  `store`, and `core` stays pure and never imports `fs`). Mutating `os.*` calls and
+  descriptor closes stay inside `fs/audit.py`, `fs/linux.py`, and `fs/syscalls/`, with one
+  exempt file, `persistence_cut/rebuild.py`, which writes modelled crash worlds. Only
+  `fs/platform.py` constructs `LinuxBackend`. Only `coordinator/root.py` calls production
+  `bind` with `CERTIFIED_ALLOWLIST`; it and one exempt file,
+  `persistence_cut/projection.py`, which binds with its caller's allowlist, are the only
+  ones to construct `AuditedBackend` or bind a volume. `persistence_cut` imports no test
+  code or test framework and never names `CERTIFIED_ALLOWLIST`
+  (`tests/test_fs_architecture.py`, `tests/core/recovery/test_recovery_architecture.py`,
+  `tests/coordinator/test_coordinator_architecture.py`,
+  `tests/persistence_cut/test_architecture.py`).
 - **Explicit public surface.** `atoms.coordinator.commands.__all__` is pinned by
   `tests/test_packaging.py`; update both deliberately when changing public commands.
 - **Pytest verbosity and xdist isolation.** `pyproject.toml` already sets `addopts = "-q"`

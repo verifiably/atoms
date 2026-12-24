@@ -12,7 +12,7 @@ MINIMAL = ("minimal-create", "minimal-replace", "minimal-delete", "minimal-move"
 COMPOUND = ("corpus-write", "archive-move", "caught-rollback", "caught-rollback-move")
 MOVE_BEARING = ("archive-move", "caught-rollback-move")
 
-ACCOUNTING = Path(__file__).parent / "fixtures" / "persistence_cut" / "accounting"
+ACCOUNTING = Path(__file__).parents[1] / "fixtures" / "persistence_cut" / "accounting"
 
 
 def assert_accounting_identity(name: str, report) -> None:
@@ -84,15 +84,14 @@ def test_an_absent_approved_directory_freezes_a_node_missing_halt(
     unchanged (`run_cell`'s own second-pass check).
     """
     import shutil
+    from functools import partial
 
     from atoms.core.assembly import AssemblyFindingKind, AssemblyHaltReason
-    from tests.persistence_model import (
-        _discard_roots,
-        _inspect,
-        cell_roots,
-        enumerate_cells,
-        run_cell,
-    )
+    from atoms.persistence_cut.cells import enumerate_cells
+    from atoms.persistence_cut.judge import run_cell
+    from atoms.persistence_cut.projection import inspect
+    from atoms.persistence_cut.rebuild import discard_roots
+    from tests.persistence_cut.synthetic import cell_roots, enter_lease
 
     def remove_approved_directory(project: Path) -> None:
         # Raises FileNotFoundError on a cut that predates `d`; `run_cell` treats that as
@@ -101,6 +100,12 @@ def test_an_absent_approved_directory_freezes_a_node_missing_halt(
 
     stream = cut_matrix.record("minimal-replace")
     cells, _ = enumerate_cells(stream)
+    enter = partial(
+        enter_lease,
+        storage=test_storage_profile,
+        monkeypatch=monkeypatch,
+        allowlist=cut_matrix.allowlist(),
+    )
 
     found = None
     for index, cell in enumerate(cells):
@@ -108,10 +113,9 @@ def test_an_absent_approved_directory_freezes_a_node_missing_halt(
         result = run_cell(
             cell,
             stream,
-            ext4_volume,
+            cell_roots(ext4_volume, slot),
             test_storage_profile,
-            monkeypatch,
-            slot=slot,
+            enter=enter,
             allowlist=cut_matrix.allowlist(),
             drift=remove_approved_directory,
             retain=True,
@@ -119,7 +123,7 @@ def test_an_absent_approved_directory_freezes_a_node_missing_halt(
         if result.counts["assembly_halted"]:
             found = (slot, result)
             break
-        _discard_roots(*cell_roots(ext4_volume, slot))
+        discard_roots(*cell_roots(ext4_volume, slot))
 
     assert found is not None, "no cell halted on the removed approved directory"
     slot, result = found
@@ -129,7 +133,7 @@ def test_an_absent_approved_directory_freezes_a_node_missing_halt(
     assert result.side_assertion_failures == ()
 
     project_root, metadata_root = cell_roots(ext4_volume, slot)
-    facts = _inspect(
+    facts = inspect(
         project_root, metadata_root, test_storage_profile, cut_matrix.allowlist()
     )
     halt = facts["record"].assembly_halt
@@ -195,8 +199,8 @@ def _assert_repaired_to_the_move_pre_state(named) -> None:
     them and left a live blocker in place.
     """
     from atoms.core.recovery import RollbackResult, TransactionState
+    from atoms.persistence_cut.judge import scratch_survivors
     from tests.fixtures.coordinator.coordinator_support import BEFORE
-    from tests.persistence_model import _scratch_survivors
 
     result = named.result
     where = f"{named.scenario} {named.tuple_name}"
@@ -206,7 +210,7 @@ def _assert_repaired_to_the_move_pre_state(named) -> None:
         f"{where}: the source was not restored: {result.world.get(SOURCE)!r}"
     )
     assert DESTINATION not in result.world, f"{where}: the destination survived the repair"
-    assert _scratch_survivors(result.world) == (), (
+    assert scratch_survivors(result.world) == (), (
         f"{where}: the ownership anchor outlived the repair"
     )
     assert result.projection[0] is TransactionState.ROLLED_BACK, where
@@ -226,14 +230,14 @@ def test_dual_name_tuples_repair_by_removing_the_destination(
     modelled tree, before reading the repair: a test that only checked the post-recovery
     world would still pass if `named_tuples` handed back some *other* cell entirely.
     """
-    from tests.persistence_model import _scratch_survivors
+    from atoms.persistence_cut.judge import scratch_survivors
 
     named = cut_matrix.named_cell(scenario, f"dual-name-{direction}", caught=caught)
     tree = named.cell.state.tree
     assert SOURCE in tree and DESTINATION in tree, (
         f"{direction}: the dual-name cut does not hold both live names"
     )
-    anchors = _scratch_survivors(tree)
+    anchors = scratch_survivors(tree)
     assert len(anchors) == 1, anchors
     # A `world_tree`/`_materialize_tree` file value grows a fourth member -- its
     # hard-link group key -- exactly when the inode carries more than one name, so
@@ -257,15 +261,15 @@ def test_anchor_only_tuples_repair_by_restoring_the_source(
     second name. Both reach the same pre-state, which is exactly why the starting world
     has to be pinned here.
     """
+    from atoms.persistence_cut.judge import scratch_survivors
     from tests.fixtures.coordinator.coordinator_support import BEFORE
-    from tests.persistence_model import _scratch_survivors
 
     named = cut_matrix.named_cell(scenario, f"anchor-only-{direction}", caught=caught)
     tree = named.cell.state.tree
     assert SOURCE not in tree and DESTINATION not in tree, (
         f"{direction}: a persistent name survived the anchor-only cut"
     )
-    anchors = _scratch_survivors(tree)
+    anchors = scratch_survivors(tree)
     assert len(anchors) == 1, anchors
     assert tree[anchors[0]][:3] == ("file", BEFORE, 0o644), tree[anchors[0]]
     _assert_repaired_to_the_move_pre_state(named)
@@ -332,7 +336,8 @@ def _mkdir_publication_cut(stream) -> tuple[int, tuple]:
     returned key is the transfer's `remove`, still pending at that cut -- the specification
     "the work-slot removal unit did not survive".
     """
-    from tests.persistence_model import Barrier, Mutation, pending_keys_at
+    from atoms.persistence_cut.state import pending_keys_at
+    from atoms.persistence_cut.stream import Barrier, Mutation
 
     insert_key = ("entry", stream.roots["project"], "d")
     publication = None
@@ -486,17 +491,13 @@ def test_same_inode_work_survivor_is_landed_not_blocker(
     halts `PLAN_PRECONDITION_CHANGED` at authorization.
     """
     import dataclasses
+    from functools import partial
 
     from atoms.core.recovery import RollbackResult, TransactionState
-    from tests.persistence_model import (
-        Cell,
-        Skip,
-        _occupied_slots,
-        apply_survivors,
-        complete_named_cell,
-        durable_state,
-        run_cell,
-    )
+    from atoms.persistence_cut.cells import Cell, complete_named_cell
+    from atoms.persistence_cut.judge import occupied_slots, run_cell
+    from atoms.persistence_cut.state import Skip, apply_survivors, durable_state
+    from tests.persistence_cut.synthetic import cell_roots, enter_lease
 
     stream = cut_matrix.record("minimal-mkdir")
     cut, remove_key = _mkdir_publication_cut(stream)
@@ -529,10 +530,14 @@ def test_same_inode_work_survivor_is_landed_not_blocker(
     result = run_cell(
         cell,
         stream,
-        ext4_volume,
+        cell_roots(ext4_volume, "same-inode-work-survivor"),
         test_storage_profile,
-        monkeypatch,
-        slot="same-inode-work-survivor",
+        enter=partial(
+            enter_lease,
+            storage=test_storage_profile,
+            monkeypatch=monkeypatch,
+            allowlist=cut_matrix.allowlist(),
+        ),
         allowlist=cut_matrix.allowlist(),
     )
 
@@ -549,7 +554,7 @@ def test_same_inode_work_survivor_is_landed_not_blocker(
         f"the work survivor was misread as a blocker: {result.projection[2]!r}"
     )
     assert survivor not in result.world, "the stale work-slot name survived recovery"
-    assert _occupied_slots(result.world) == (), _occupied_slots(result.world)
+    assert occupied_slots(result.world) == (), occupied_slots(result.world)
     assert "project/d" not in result.world, (
         "the landed directory was preserved instead of being undone"
     )
@@ -565,7 +570,7 @@ def test_same_inode_work_survivor_is_landed_not_blocker(
 # passes silently; the suppressed barrier is exactly what leaves the designated units
 # pending, and dropping them is what materializes the designated failure.
 #
-# The arms are data (`tests.persistence_model.SABOTAGE_ARMS`) rather than per-test
+# The arms are data (`tests.persistence_cut.synthetic.SABOTAGE_ARMS`) rather than per-test
 # monkeypatching: the plan's sketch patched a `flush_*` function in a module, which
 # would suppress the *real* fsync and leave the model still recording a Barrier -- the
 # opposite of what the specification arms need, since the model's recorded view is what the
@@ -644,7 +649,7 @@ def test_a_sabotaged_run_is_memoized_within_the_process(cut_matrix, monkeypatch)
     the three-arm test's per-arm equality is what proves one arm's report never serves
     another's request. A fresh process has an empty cache and must record for itself.
     """
-    from tests.persistence_model import Sweeper
+    from tests.persistence_cut.synthetic import Sweeper
 
     first = cut_matrix("minimal-create", sabotage="blob-flush")
     assert first.designated_failures == ("blob-integrity",)

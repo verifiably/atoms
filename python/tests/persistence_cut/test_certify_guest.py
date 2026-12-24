@@ -7,7 +7,8 @@ reconstruction and judgment helpers it imports.
 
 from __future__ import annotations
 
-from tests.persistence_model import enumerate_cells, realign_durable_identities, reconstruct
+from atoms.persistence_cut.cells import enumerate_cells
+from atoms.persistence_cut.rebuild import realign_durable_identities, reconstruct
 from tools.certify import guest_init
 
 

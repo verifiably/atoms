@@ -719,7 +719,7 @@ def persistence_recording(coordinator_on, monkeypatch):
 
     def record(name: str, *, caught: bool = False):
         from tests.exerciser import scenario
-        from tests.persistence_model import record_scenario
+        from tests.persistence_cut.synthetic import record_scenario
 
         return record_scenario(scenario(name), coordinator_on(), monkeypatch, caught=caught)
 
@@ -737,7 +737,7 @@ def cut_matrix(ext4_volume, test_storage_profile, monkeypatch):
     four compound ones, Task 8's two directions) would fail seeding the second. The
     `Sweeper` mints a fresh project root per recording on the same ext4 volume instead.
     """
-    from tests.persistence_model import Sweeper
+    from tests.persistence_cut.synthetic import Sweeper
 
     return Sweeper(ext4_volume, test_storage_profile, monkeypatch)
 
@@ -761,7 +761,7 @@ def exerciser_child(ext4_volume, test_storage_profile, monkeypatch):
     def run(name: str) -> dict:
         from atoms.fs.linux import LinuxBackend
         from tests.coordinator.test_coordinator_kill_matrix import _child
-        from tests.persistence_model import _enter_lease, durable_projection
+        from tests.persistence_cut.synthetic import durable_projection, enter_lease
 
         index = next(counter)
         project = ext4_volume / f"whole-cell-{index}-project"
@@ -777,8 +777,13 @@ def exerciser_child(ext4_volume, test_storage_profile, monkeypatch):
         with acquire_project_lock(LinuxBackend(), str(metadata)) as lock:
             allowlist = build_test_allowlist(lock, str(project), test_storage_profile)
         captured: list[tuple] = []
-        kind, _ = _enter_lease(
-            project, metadata, test_storage_profile, monkeypatch, captured, allowlist
+        kind = enter_lease(
+            project,
+            metadata,
+            captured,
+            storage=test_storage_profile,
+            monkeypatch=monkeypatch,
+            allowlist=allowlist,
         )
         assert kind == "resolved", f"{name}: the second pass halted"
         assert captured == [], (

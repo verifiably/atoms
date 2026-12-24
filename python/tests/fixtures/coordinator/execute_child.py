@@ -193,7 +193,7 @@ def main(project_root: str, metadata_root: str) -> int:
         )
         result["outcome"] = outcome.outcome.value
         if config.get("projection"):
-            from tests.persistence_model import durable_projection
+            from tests.persistence_cut.synthetic import durable_projection
 
             result["projection"] = durable_projection(
                 project_root, metadata_root, STORAGE, root.CERTIFIED_ALLOWLIST

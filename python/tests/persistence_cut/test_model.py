@@ -67,7 +67,7 @@ def test_full_durable_reconstruction_equals_the_live_final_world(
     gives for free.
 
     "Every pending unit surviving" means the *maximal* survivable subset
-    (`_maximal_survivors`), not the raw `pending_keys_at` set verbatim: capability
+    (`maximal_survivors`), not the raw `pending_keys_at` set verbatim: capability
     probing performs un-flushed create+remove churn inside the recorded transaction
     itself, leaving `data`/`meta` keys (and the occasional `remove`) permanently
     orphaned once keyed replacement forgets their paired entry -- inert leftovers with
@@ -79,19 +79,19 @@ def test_full_durable_reconstruction_equals_the_live_final_world(
     (silently un-recording a real `exchange`), so dropping one is a hard failure here,
     not a quiet coverage gap.
     """
-    from tests.persistence_model import (
+    from atoms.persistence_cut.judge import world_digest
+    from atoms.persistence_cut.rebuild import reconstruct
+    from atoms.persistence_cut.state import (
         Skip,
-        _maximal_survivors,
         apply_survivors,
         durable_state,
+        maximal_survivors,
         pending_keys_at,
-        reconstruct,
-        world_digest,
     )
 
     stream = persistence_recording(name)
     end = len(stream.events)
-    survivors = _maximal_survivors(stream, end)
+    survivors = maximal_survivors(stream, end)
     pending = stream.pending_before(end)
     dropped = pending_keys_at(stream, end) - survivors
     for key in dropped:
@@ -116,19 +116,13 @@ def test_reconstruction_preserves_hard_link_relations(persistence_recording, ext
     """The move's anchor and destination must share one inode after reconstruction."""
     import os
 
-    from tests.persistence_model import (
-        Skip,
-        _maximal_survivors,
-        _resolve,
-        apply_survivors,
-        durable_state,
-        reconstruct,
-    )
+    from atoms.persistence_cut.rebuild import reconstruct, resolve
+    from atoms.persistence_cut.state import Skip, apply_survivors, durable_state, maximal_survivors
 
     stream = persistence_recording("minimal-move")
     cut = stream.index_after(change="insert")
     state = apply_survivors(
-        durable_state(stream, cut), stream, cut, _maximal_survivors(stream, cut)
+        durable_state(stream, cut), stream, cut, maximal_survivors(stream, cut)
     )
     assert not isinstance(state, Skip), state
 
@@ -146,8 +140,8 @@ def test_reconstruction_preserves_hard_link_relations(persistence_recording, ext
     metadata.mkdir()
     reconstruct(state, project, metadata)
 
-    assert os.stat(_resolve(dest, project, metadata)).st_ino == os.stat(
-        _resolve(anchor, project, metadata)
+    assert os.stat(resolve(dest, project, metadata)).st_ino == os.stat(
+        resolve(anchor, project, metadata)
     ).st_ino
 
 
@@ -163,7 +157,7 @@ def _group_by_link(tree):
 
 
 def test_move_generates_all_named_forward_tuples(persistence_recording):
-    from tests.persistence_model import named_tuples
+    from atoms.persistence_cut.cells import named_tuples
 
     stream = persistence_recording("minimal-move")
     cells = named_tuples(stream)
@@ -171,7 +165,7 @@ def test_move_generates_all_named_forward_tuples(persistence_recording):
 
 
 def test_reverse_move_tuples_come_from_the_caught_stream(persistence_recording):
-    from tests.persistence_model import named_tuples
+    from atoms.persistence_cut.cells import named_tuples
 
     stream = persistence_recording("caught-rollback-move", caught=True)
     cells = named_tuples(stream)
@@ -181,14 +175,14 @@ def test_reverse_move_tuples_come_from_the_caught_stream(persistence_recording):
 
 def test_named_tuples_is_empty_on_a_non_move_scenario(persistence_recording):
     """Erratum 3: named-tuple assertions apply only to move-bearing scenarios."""
-    from tests.persistence_model import named_tuples
+    from atoms.persistence_cut.cells import named_tuples
 
     stream = persistence_recording("minimal-create")
     assert named_tuples(stream) == {}
 
 
 def test_enumeration_counts_and_reports_skips_by_reason(persistence_recording):
-    from tests.persistence_model import enumerate_cells
+    from atoms.persistence_cut.cells import enumerate_cells
 
     stream = persistence_recording("minimal-create")
     cells, accounting = enumerate_cells(stream)
@@ -212,7 +206,7 @@ def test_the_pending_cap_fails_loud(persistence_recording):
     """
     import pytest
 
-    from tests.persistence_model import PendingCapExceeded, enumerate_cells
+    from atoms.persistence_cut.cells import PendingCapExceeded, enumerate_cells
 
     stream = persistence_recording("corpus-write")
     with pytest.raises(PendingCapExceeded):
@@ -241,7 +235,7 @@ def test_the_default_cap_holds_across_every_recordable_scenario(
     scenario's `seed_world` needs its own fresh project root, not a second scenario's
     leftover tree from `coordinator_on`.
     """
-    from tests.persistence_model import enumerate_cells
+    from atoms.persistence_cut.cells import enumerate_cells
 
     stream = persistence_recording(name, caught=caught)
     _, accounting = enumerate_cells(stream)
@@ -277,12 +271,9 @@ def test_a_mode_change_tears_and_the_zero_mode_path_still_reconstructs(
     import os
     import stat
 
-    from tests.persistence_model import (
-        Mutation,
-        _resolve,
-        enumerate_cells,
-        reconstruct,
-    )
+    from atoms.persistence_cut.cells import enumerate_cells
+    from atoms.persistence_cut.rebuild import reconstruct, resolve
+    from atoms.persistence_cut.stream import Mutation
 
     stream = persistence_recording("minimal-mkdir")
     changes = {
@@ -317,7 +308,7 @@ def test_a_mode_change_tears_and_the_zero_mode_path_still_reconstructs(
         project.mkdir()
         metadata.mkdir()
         reconstruct(state, project, metadata)
-        assert stat.S_IMODE(os.stat(_resolve(path, project, metadata)).st_mode) == mode
+        assert stat.S_IMODE(os.stat(resolve(path, project, metadata)).st_mode) == mode
 
     # --- the mode-0 reconstruction path (the specification ordering) --------------------
     source = cells[modes[creation_mode]].state
@@ -341,7 +332,7 @@ def test_a_mode_change_tears_and_the_zero_mode_path_still_reconstructs(
     metadata.mkdir()
     reconstruct(state, project, metadata)
 
-    on_disk_dir = _resolve(populated, project, metadata)
+    on_disk_dir = resolve(populated, project, metadata)
     assert stat.S_IMODE(os.stat(on_disk_dir).st_mode) == 0
 
     # Mode 0 genuinely blocks even the owner from resolving a name underneath it (POSIX
@@ -351,7 +342,7 @@ def test_a_mode_change_tears_and_the_zero_mode_path_still_reconstructs(
     # in-memory tree), temporarily restore search access, purely for this assertion,
     # then put it back.
     child_path = next(other for other in state.tree if other.startswith(f"{populated}/"))
-    on_disk_child = _resolve(child_path, project, metadata)
+    on_disk_child = resolve(child_path, project, metadata)
     child_value = state.tree[child_path]
     os.chmod(on_disk_dir, 0o700)
     try:

@@ -1,0 +1,409 @@
+"""The survivor product: every reconstructible cell of a stream, and its accounting."""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+from dataclasses import dataclass
+from typing import cast
+
+from atoms.persistence_cut.state import (
+    Skip,
+    WorldState,
+    WorldTree,
+    apply_chosen,
+    apply_survivors,
+    apply_unit,
+    chosen_order,
+    durable_state,
+    pending_keys_at,
+    pending_with_positions,
+    reverse_index,
+)
+from atoms.persistence_cut.stream import Mutation, Stream, Unit, UnitKey
+
+
+def _probe_root_token(stream: Stream) -> int | None:
+    """The token naming `metadata/probe` (`atoms.fs.bootstrap.PROBE_DIRECTORY`) --
+    created at seed-owned bootstrap (the specification: bootstrap publication is seed's, not
+    recorded), so it lives in `seed_entries`, never as a recorded `Mutation`."""
+    metadata_root = stream.roots.get("metadata")
+    if metadata_root is None:
+        return None
+    return stream.seed_entries.get((metadata_root, "probe"))
+
+
+def probe_classification(stream: Stream) -> tuple[frozenset[int], dict[int, frozenset[int]]]:
+    """`(probe_tokens, token_parents)` for the whole stream, computed once (it is
+    cut-independent) and shared by every cut's classification:
+
+    `probe_tokens` is every token that *is* `metadata/probe`, or is transitively
+    contained by it -- `src/atoms/fs/probe.py`'s capability probing nests freely
+    (`src`/`dst` link-anchor probing creates and populates its own child
+    directories), so membership is discovered by a single forward pass: an object
+    inserted under an already-known probe parent is itself a probe token from then on
+    (a child cannot be created before its parent).
+
+    `token_parents` is, for every token that was ever named by an `entry` unit
+    (`insert`/`replace`, anywhere in the stream) or by a seed-era entry, the set of
+    every *parent* token it was ever bound under -- the CONTROLLER ruling's
+    `data`/`meta` classification ("every name its token ever held lives there") reads
+    directly off this.
+    """
+    probe_root = _probe_root_token(stream)
+    probe_tokens: set[int] = {probe_root} if probe_root is not None else set()
+    token_parents: dict[int, set[int]] = {}
+    for (parent, _name), token in stream.seed_entries.items():
+        token_parents.setdefault(token, set()).add(parent)
+    for event in stream.events:
+        if type(event) is not Mutation:
+            continue
+        for unit in event.units:
+            if unit.key[0] != "entry" or unit.change not in ("insert", "replace"):
+                continue
+            if unit.object_token is None:
+                continue
+            parent = unit.key[1]
+            token_parents.setdefault(unit.object_token, set()).add(parent)
+            if parent in probe_tokens:
+                probe_tokens.add(unit.object_token)
+    return frozenset(probe_tokens), {
+        token: frozenset(parents) for token, parents in token_parents.items()
+    }
+
+
+def is_probe_noise(
+    key: tuple,
+    probe_tokens: frozenset[int],
+    token_parents: dict[int, frozenset[int]],
+) -> bool:
+    """CONTROLLER ruling #1: an `entry` key is probe-noise iff its parent lies in the
+    `probe/` subtree; a `data`/`meta` key is probe-noise iff *every* parent its token
+    was ever bound under does -- a token with no recorded binding at all (should not
+    occur; every `data`/`meta` unit's token was named by some `entry` insert) is
+    conservatively TRANSACTIONAL, never silently folded away.
+    """
+    if key[0] == "entry":
+        return key[1] in probe_tokens
+    parents = token_parents.get(key[1])
+    return bool(parents) and parents <= probe_tokens
+
+
+def _tree_digest(tree: WorldTree) -> str:
+    """A deterministic dedupe key for a `WorldState.tree` (design's `(state digest,
+    backup_id)` dedupe pair) -- not a security digest, only stable ordering."""
+    digest = hashlib.sha256()
+    for path, value in sorted(tree.items()):
+        digest.update(path.encode())
+        digest.update(b"\0")
+        digest.update(repr(value).encode())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+class PendingCapExceeded(Exception):
+    """A cut's pending *transactional* key count exceeded `enumerate_cells`'s
+    `pending_cap` -- loud, never sampled: "a cap breach means the model
+    or the engine changed, and the matrix must say so.\""""
+
+
+@dataclass(frozen=True)
+class Cell:
+    """One reconstructible world at a cut: the chosen pending-key subset (the
+    transactional combo plus whichever probe-noise keys folded in) and the
+    `WorldState` `apply_survivors`' own engine built from it."""
+
+    cut: int
+    survivors: frozenset[UnitKey]
+    state: WorldState
+
+
+@dataclass(frozen=True)
+class SweepAccounting:
+    """The sweep's bookkeeping: how many cells were kept, how many worlds deduped away
+    (identical `(tree digest, backup_id)`), how many survivor subsets were skipped by
+    reason, and `probe_folded` -- the total count of probe-noise keys folded into a
+    *kept* cell across the whole sweep (summed, not deduplicated: a probe-noise key
+    folded into ten different cells counts ten times), evidence that probe-noise
+    reclamation actually ran rather than merely being declared."""
+
+    cells: int
+    deduped: int
+    skips: dict[str, int]
+    probe_folded: int
+
+
+def _fold(
+    stream: Stream,
+    base: WorldState,
+    positioned: dict[tuple, tuple[int, Unit]],
+    mandatory: frozenset[tuple],
+    optional: frozenset[tuple],
+) -> tuple[str | None, frozenset[tuple]]:
+    """One applicability pass, in true stream order, over `mandatory | optional` --
+    CRITICAL 2: the *same* engine (`chosen_order`'s tie-break, `apply_unit`'s strict
+    rules) that judges the final `Cell`, not a second, differently-ordered one. A
+    `mandatory` (chosen transactional survivor) unit that fails aborts the whole combo
+    immediately, returning its `Skip` reason and no accepted optionals -- matching
+    `apply_survivors`' own all-or-nothing contract for a chosen key. An `optional`
+    (probe-noise) unit that fails is simply excluded and the pass continues: the
+    maximal-applicable probe-noise fold (`maximal_survivors`'s own greedy philosophy,
+    the specification "an unreachable inode carries no observable state"), computed by
+    exactly the ordering that will later re-apply it, so a fold decision can never
+    diverge from what `apply_survivors` itself would say about the same merged set --
+    `apply_unit` never mutates on failure, so an excluded optional key leaves no trace
+    for the units still to come.
+    """
+    ordered = sorted(
+        ((key, positioned[key]) for key in mandatory | optional),
+        key=lambda item: (item[1][0], chosen_order(item[1][1].key)),
+    )
+    entries = dict(base.entries)
+    modes = dict(base.modes)
+    images = dict(base.images)
+    reverse = reverse_index(entries)
+    accepted: set[tuple] = set()
+    for key, (_, unit) in ordered:
+        reason = apply_unit(unit, entries, modes, images, reverse, strict=True)
+        if key in mandatory:
+            if reason is not None:
+                return reason, frozenset()
+        elif reason is None:
+            accepted.add(key)
+    return None, frozenset(accepted)
+
+
+def enumerate_cells(
+    stream: Stream, *, pending_cap: int = 12
+) -> tuple[tuple[Cell, ...], SweepAccounting]:
+    """Every reconstructible cell of `stream`, materialized (erratum 2 -- a pair, never
+    an iterator): walk every cut index (the specification "an index into the recorded
+    stream"), split that cut's pending keys into TRANSACTIONAL and probe-noise
+    (`is_probe_noise`; CONTROLLER ruling #1), and take the full powerset over the
+    transactional keys **of every kind** (`entry`, `data`, `meta`) -- the specification
+    full-independence adversary, restored: a scenario's own mode/content axis is
+    genuinely combinatorial (a create's entry landing without its paired mode unit is
+    the specification own reconstructible shape), so it is swept, not folded away.
+
+    Every transactional combo is completed by the maximal-applicable probe-noise fold
+    (`_fold`) -- capability probing's own churn is unconditionally reclaimed at lease
+    entry (`atoms.fs.bootstrap.reclaim_probe_survivors`) regardless of which
+    transactional units happen to survive a given cut, so it contributes at most one
+    deterministic outcome per combo, never an independent branch (ruling #3).
+
+    `pending_cap` bounds the cut's transactional pending-key count (every kind, not
+    just `entry`) before the walk raises `PendingCapExceeded` -- loud, never sampled.
+    Measured across every synthetic scenario, the transactional dimension never exceeds
+    6 simultaneously pending keys (probe-noise separately reaches 24-51) -- comfortably
+    under the default cap, and matching the specification "the engine's barrier discipline
+    keeps pending sets small" read as being about the engine's *own* transactional
+    surface, not capability-probing scratch.
+
+    Identical `(tree digest, backup_id)` worlds dedupe -- expected and common, since
+    many adjacent cuts share the same durable base and the same transactional
+    powerset.
+    """
+    probe_tokens, token_parents = probe_classification(stream)
+
+    cells: list[Cell] = []
+    seen: set[tuple[str, int | None]] = set()
+    deduped = 0
+    skips: dict[str, int] = {}
+    probe_folded = 0
+
+    for cut in range(len(stream.events) + 1):
+        pending = pending_keys_at(stream, cut)
+        transactional = tuple(
+            sorted(
+                key for key in pending
+                if not is_probe_noise(key, probe_tokens, token_parents)
+            )
+        )
+        probe_keys = frozenset(
+            key for key in pending if is_probe_noise(key, probe_tokens, token_parents)
+        )
+        if len(transactional) > pending_cap:
+            raise PendingCapExceeded(
+                f"cut {cut}: {len(transactional)} pending transactional keys exceeds "
+                f"pending_cap={pending_cap}"
+            )
+        base = durable_state(stream, cut)
+        positioned = pending_with_positions(stream, cut)
+        for size in range(len(transactional) + 1):
+            for combo in itertools.combinations(transactional, size):
+                mandatory = frozenset(combo)
+                reason, accepted = _fold(stream, base, positioned, mandatory, probe_keys)
+                if reason is not None:
+                    skips[reason] = skips.get(reason, 0) + 1
+                    continue
+                survivors = mandatory | accepted
+                result = apply_chosen(base, stream, cut, positioned, survivors)
+                if isinstance(result, Skip):
+                    skips[result.reason] = skips.get(result.reason, 0) + 1
+                    continue
+                dedupe_key = (_tree_digest(result.tree), result.backup_id)
+                if dedupe_key in seen:
+                    deduped += 1
+                    continue
+                seen.add(dedupe_key)
+                probe_folded += len(accepted)
+                cells.append(Cell(cut, cast("frozenset[UnitKey]", survivors), result))
+
+    return tuple(cells), SweepAccounting(
+        cells=len(cells), deduped=deduped, skips=skips, probe_folded=probe_folded
+    )
+
+
+def named_tuples(stream: Stream) -> dict[str, Cell]:
+    """`{"dual-name-forward", "anchor-only-forward"}` and, in a caught-rollback move
+    stream, `{"dual-name-reverse", "anchor-only-reverse"}`.
+
+    A move's transfer is a two-unit `remove`+`insert` `Mutation` sharing an object
+    token that also carries a `link_anchor`-shaped insert elsewhere in the stream (a
+    single-unit entry `insert` Mutation) -- rollback re-moves a landed move by emitting
+    a *second*, structurally identical transfer of the same token, so a caught-rollback
+    stream carries two matches, not one.
+
+    Minor 8: `src/atoms/fs/probe.py`'s own hard-link capability probing performs the
+    identical shape (a rename under `src`/`dst`, and its own `link_anchor`) on
+    different tokens -- unenforced by token identity alone, since nothing stops two
+    *different* object tokens from each independently matching the shape. Candidates
+    whose remove/insert parent lies in the `probe/` subtree (`is_probe_noise`) are
+    excluded before shape-matching, so only the scenario's own move can ever match.
+
+    Direction: `TransactionState.ROLLING_BACK`'s `"rolling_back"` commit is the
+    earliest point any effect's undo can begin (`classify_recovery` always transitions
+    to `ROLLING_BACK` before any per-effect `UNDO_STARTED` step) -- a transfer at or
+    after it is the reverse (UNDO-era) traffic; before it (or when the stream never
+    rolls back at all) is forward.
+
+    For each match, the cut immediately after its `Mutation` names two single-survivor
+    cells -- `{insert}` (both names momentarily alive: dual-name) and `{remove}` (the
+    anchor is the only surviving name: anchor-only) -- the specification "a remove of an
+    entry that is durably present applies" is exactly how anchor-only arises. Contract: /the specification calls both **generated, never skipped**: either resolving to `Skip`
+    raises `KeyError` naming the tuple, rather than silently omitting it.
+    """
+    probe_tokens, _ = probe_classification(stream)
+
+    try:
+        boundary = stream.commit_index("rolling_back")
+    except KeyError:
+        boundary = len(stream.events)
+
+    # An anchor insert is a single-unit entry `insert` that leaves its token with a
+    # SECOND live name -- `index_after`'s discriminator, applied here too. Shape alone
+    # is not enough since the specification creation-mode ruling made a creation a
+    # single-unit entry insert as well (it used to carry a paired `meta mode` unit, and
+    # a two-unit event was excluded from this scan for free): without the second-name
+    # test, every `create_exclusive`/`mkdir_child` token would register as an anchor,
+    # and every work->live publication transfer would then match the tuple shape --
+    # measured, `minimal-create` grew a spurious `anchor-only-forward`.
+    anchor_tokens: set[int] = set()
+    live: dict[tuple[int, str], int] = dict(stream.seed_entries)
+    names: dict[int, set[tuple[int, str]]] = {}
+    for entry_key, token in live.items():
+        names.setdefault(token, set()).add(entry_key)
+    for event in stream.events:
+        if type(event) is not Mutation:
+            continue
+        for unit in event.units:
+            if unit.key[0] != "entry":
+                continue
+            entry_key = (unit.key[1], unit.key[2])
+            displaced = live.pop(entry_key, None)
+            if displaced is not None:
+                names[displaced].discard(entry_key)
+            if unit.change in ("insert", "replace") and unit.object_token is not None:
+                live[entry_key] = unit.object_token
+                names.setdefault(unit.object_token, set()).add(entry_key)
+        if len(event.units) != 1:
+            continue
+        unit = event.units[0]
+        if unit.key[0] != "entry" or unit.change != "insert" or unit.object_token is None:
+            continue
+        if unit.key[1] in probe_tokens:
+            continue
+        if len(names.get(unit.object_token, ())) > 1:
+            anchor_tokens.add(unit.object_token)
+
+    result: dict[str, Cell] = {}
+    for index, event in enumerate(stream.events):
+        if type(event) is not Mutation or len(event.units) != 2:
+            continue
+        by_change = {unit.change: unit for unit in event.units}
+        if set(by_change) != {"remove", "insert"}:
+            continue
+        remove_unit, insert_unit = by_change["remove"], by_change["insert"]
+        if remove_unit.key[0] != "entry" or insert_unit.key[0] != "entry":
+            continue
+        if remove_unit.key[1] in probe_tokens or insert_unit.key[1] in probe_tokens:
+            continue
+        if remove_unit.object_token != insert_unit.object_token:
+            continue
+        if remove_unit.object_token not in anchor_tokens:
+            continue
+
+        direction = "forward" if index < boundary else "reverse"
+        cut = index + 1
+        base = durable_state(stream, cut)
+
+        dual_survivors = frozenset({insert_unit.key})
+        dual = apply_survivors(base, stream, cut, dual_survivors)
+        if isinstance(dual, Skip):
+            raise KeyError(f"dual-name-{direction}")
+        result[f"dual-name-{direction}"] = Cell(
+            cut, cast("frozenset[UnitKey]", dual_survivors), dual
+        )
+
+        anchor_survivors = frozenset({remove_unit.key})
+        anchor = apply_survivors(base, stream, cut, anchor_survivors)
+        if isinstance(anchor, Skip):
+            raise KeyError(f"anchor-only-{direction}")
+        result[f"anchor-only-{direction}"] = Cell(
+            cut, cast("frozenset[UnitKey]", anchor_survivors), anchor
+        )
+
+    return result
+
+
+def complete_named_cell(cell: Cell, stream: Stream) -> Cell:
+    """Complete a bare `apply_survivors`-built cell into a physically runnable one.
+
+    `named_tuples` builds its four cells through `apply_survivors` with a single chosen
+    *entry* key, so every other pending key at that cut is dropped. Contract:  defines
+    those tuples purely by which **names** are live -- dual-name keeps the transfer's
+    insert, anchor-only keeps its remove -- and says nothing about the modes and byte
+    images of unrelated objects, which the bare cell would silently drop along with
+    everything else: unwritten file content, and every pending mode *change*.
+
+    So the entry topology is left exactly as the tuple names it -- no other `entry` key
+    is ever folded in, since that is precisely what distinguishes the two tuples -- and
+    every non-`entry` pending key, plus the probe-noise keys `enumerate_cells` folds
+    anyway, is offered to the same `_fold` pass the sweep uses. Two survivor
+    vocabularies, one physical cell, one applicability engine.
+
+    History worth keeping: before the specification creation-mode ruling (2026-08-15) a
+    dropped *creation* mode unit reconstructed its object at mode `0`, and both
+    `minimal-move` tuples then refused the lease on an inaccessible
+    `metadata/work/<txid>` instead of performing the repair their directed tests exist
+    to observe. The ruling removed that failure mode at the source; this completion is
+    still required for the tears that remain.
+    """
+    probe_tokens, token_parents = probe_classification(stream)
+    positioned = pending_with_positions(stream, cell.cut)
+    optional = frozenset(
+        key
+        for key in pending_keys_at(stream, cell.cut)
+        if key not in cell.survivors
+        and (key[0] != "entry" or is_probe_noise(key, probe_tokens, token_parents))
+    )
+    base = durable_state(stream, cell.cut)
+    mandatory = frozenset(cell.survivors)
+    reason, accepted = _fold(stream, base, positioned, mandatory, optional)
+    if reason is not None:
+        raise KeyError(f"a named cell at cut {cell.cut} is unrepresentable: {reason}")
+    survivors = mandatory | accepted
+    state = apply_chosen(base, stream, cell.cut, positioned, survivors)
+    if isinstance(state, Skip):
+        raise KeyError(f"a named cell at cut {cell.cut} skipped: {state.reason}")
+    return Cell(cell.cut, cast("frozenset[UnitKey]", survivors), state)
