@@ -67,6 +67,7 @@ def test_the_persistence_cut_package_exports_the_approved_public_names():
         "halt_cause",
         "kill_points",
         "record",
+        "require_ext4_jbd2",
         "sweep",
     ]
     missing = [name for name in persistence_cut.__all__ if not hasattr(persistence_cut, name)]

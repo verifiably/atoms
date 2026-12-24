@@ -6,18 +6,26 @@ The pin below is a regression pin, not a certificate: the sweep it matches is
 
 from __future__ import annotations
 
+import json
+import os
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from atoms.coordinator.commands import register_root
+from atoms.core.effects import CreateDirectory, CreateFileNoClobber, DeletePath, MoveNoClobber, ReplaceFile
 from atoms.core.errors import TransactionHalted
+from atoms.core.fingerprint import ABSENT, DirectoryState
 from atoms.core.recovery import RollbackResult, TransactionState
+from atoms.core.scratch import CHAIN_LEAF, scratch_leaf
 from atoms.fs.backend import Backend
 from atoms.fs.platform import select_backend
 from atoms.persistence_cut import (
     Cell,
+    CutPolicy,
     CutRoot,
     Position,
     PositionIdentity,
@@ -31,7 +39,10 @@ from atoms.persistence_cut import (
     record,
 )
 from atoms.persistence_cut.judge import CellResult
+from atoms.persistence_cut.stream import Mutation
 from tests.persistence_cut import publisher
+from tests.persistence_cut.test_enumeration import _recorded
+from tests.persistence_cut.test_pin import KNOWN_HALTS
 from tests.persistence_cut.test_sweep import (
     BOUNDARY,
     FILES,
@@ -390,3 +401,172 @@ def test_a_preserved_entry_gone_by_the_check_is_still_residue(ext4_volume):
     assert all("external_drift_preserved" in entry.detail for entry in report.residue)
     assert report.consumer_disagreements == ()
     assert report.verdict == "violation"
+
+
+_MIXED = ("mk", "mv", "del", "rep", "last")
+_OLD = {"del": (b"del", 0o600), "mv": (b"mv", 0o600), "rep": (b"rep", 0o600)}
+_NEW = {"d": (None, 0o700), "d/mv": (b"mv", 0o600), "rep": (b"new", 0o600), "last": (b"last", 0o600)}
+_PAIRED = CutPolicy(pre_record="boundary", rename_model="ext4-jbd2")
+
+
+def _mixed(volume, fail):
+    workspace = allocate_workspace(volume)
+    root = CutRoot(workspace.path / "r", workspace.path / "rm")
+    backend = select_backend()
+
+    def file(content):
+        return publisher._file_state(content, 0o600)
+
+    with publisher._on_the_test_volume(root):
+        root.project_root.mkdir()
+        register_root(backend, str(root.project_root), str(root.metadata_root), publisher.STORAGE,
+                      genesis_payload=b"g", registered_surface=())
+        publisher._transact(
+            backend, root,
+            [CreateFileNoClobber(effect_id="s-" + n, path=n, post=file(n.encode())) for n in _OLD],
+            dict.fromkeys(_OLD, ABSENT), {n: file(n.encode()) for n in _OLD}, [n.encode() for n in _OLD],
+        )
+
+    def act(recorder):
+        with publisher._on_the_test_volume(root):
+            publisher._enter_lease(recorder, root)
+            directory = DirectoryState(mode=0o700)
+            return publisher._transact(
+                recorder, root, [
+                    CreateDirectory(effect_id="mk", path="d", post=directory),
+                    MoveNoClobber(effect_id="mv", source="mv", destination="d/mv", source_pre=file(b"mv")),
+                    DeletePath(effect_id="del", path="del", pre=file(b"del")),
+                    ReplaceFile(effect_id="rep", path="rep", pre=file(b"rep"), post=file(b"new")),
+                    CreateFileNoClobber(effect_id="last", path="last", post=file(b"last")),
+                ],
+                {"d": ABSENT, "mv": file(b"mv"), "d/mv": ABSENT, "del": file(b"del"),
+                 "rep": file(b"rep"), "last": ABSENT},
+                {"d": directory, "mv": ABSENT, "d/mv": file(b"mv"), "del": ABSENT,
+                 "rep": file(b"new"), "last": file(b"last")},
+                [b"new", b"last"],
+            )
+
+    return record(Workload("mixed", workspace, root, (), act), backend=backend,
+                  patcher=pytest.MonkeyPatch(), fail_effect=fail)
+
+
+def _tree(root):
+    publisher.read_pointer(root)
+    return {
+        str(path.relative_to(root.project_root)):
+            (path.read_bytes() if path.is_file() else None, path.stat().st_mode & 0o7777)
+        for path in root.project_root.rglob("*")
+        if path.relative_to(root.project_root).parts[0] != CHAIN_LEAF
+    }
+
+
+def _receipt(name, report, endpoints):
+    document = report.to_json()
+    assert json.loads(json.dumps(document)) == document
+    if directory := os.environ.get("ATOMS_SWEEP_REPORT_DIR"):
+        with (Path(directory) / f"{name}.json").open("x") as output:
+            json.dump({"report": document, "endpoints": endpoints}, output, indent=2)
+
+
+def _check_pairs(rec, cells, rows):
+    """At every apply and undo compare both names with the actual recorded inodes."""
+    stream = rec.stream
+    result = {}
+    for row in rows:
+        pair, = row.pairs
+        effect_id = pair.live[1]
+        effect = next(e for e in rec.effects if e.effect_id == effect_id)
+        role = "tombstone" if isinstance(effect, DeletePath) else "staging"
+        slot = scratch_leaf(rec.txid, effect_id, role)
+        path = effect.path
+        parent = stream.roots["project"]
+        if "/" in path:
+            directory, path = path.split("/")
+            parent = next(cell.state.entries[parent, directory] for cell in cells
+                          if (parent, directory) in cell.state.entries)
+        live = parent, path
+        scratch = parent, slot
+        old = stream.seed_entries.get(live)
+        new = None if isinstance(effect, DeletePath) else next(
+            u.object_token for event in stream.events if isinstance(event, Mutation)
+            for u in event.units if u.key == ("entry", *scratch) and u.change == "insert"
+        )
+        expected = {(old, new), (new, old)}
+        if pair.predecessor:
+            expected.add((old, None))
+        actual = {(c.state.entries.get(live), c.state.entries.get(scratch))
+                  for c in cells for p in c.positions if p.identity is not None
+                  and (p.stage, p.identity.offset) == (row.stage, row.offset)}
+        assert actual == expected
+        assert row.legal == len(expected) == row.new_cells + row.deduped
+        result[row.stage] = sorted(actual, key=repr)
+    return result
+
+
+def _exercise(rec, name, observe, expect, policy, stages):
+    cells, counts = enumerate_cells(rec, policy=policy)
+    ids = [p.identity for c in cells for p in c.positions]
+    assert len(set(ids)) == len(ids) == counts.positions_covered
+    assert {row.stage for row in counts.rename_cuts} == stages
+    endpoints = _check_pairs(rec, cells, counts.rename_cuts)
+    reads = 0
+    judged = []
+
+    def read(root):
+        nonlocal reads
+        reads += 1
+        return observe(root)
+
+    def owed(pos):
+        judged.append(pos.identity)
+        return expect(pos)
+
+    report = swept(rec, observe=read, expect=owed, policy=policy)
+    _receipt(name, report, endpoints)
+    assert report.rename_model == policy.rename_model and report.rename_cuts == counts.rename_cuts
+    assert report.positions_covered == report.cells + report.deduped == len(ids)
+    assert Counter(judged) + Counter(u.identity for u in report.unobserved) == Counter(ids)
+    if policy == _PAIRED:
+        assert report.verdict == "zero-violation" and not report.unobserved
+        assert not report.check_pin(())
+        assert reads == 2 * report.cells
+    else:
+        assert report.verdict == "inconclusive"
+    return report
+
+
+@pytest.mark.parametrize("fail", [None, 0, 1, 2, 3, 4])
+def test_mixed_rename_endpoints(ext4_volume, fail):
+    rec = _mixed(ext4_volume, fail)
+    assert tuple(e.effect_id for e in rec.effects) == _MIXED
+    done = _MIXED[:fail]
+    names = [stage.name for stage in rec.stages]
+    assert tuple(e for e in _MIXED if e + "-done" in names) == done
+    assert (rec.decision_position is None) == (fail is not None)
+    if fail is not None:
+        assert isinstance(rec.error, OSError) and f"effect {fail} ({_MIXED[fail]})" in str(rec.error)
+        assert "rolled_back" in names and "detach" in names
+    else:
+        assert rec.error is None
+    stages = {e + "-started" for e in done[2:]}
+    if fail is not None:
+        stages.update(e + "-undo_started" for e in done[2:])
+    _exercise(rec, f"mixed-{fail}", _tree, lambda p: _NEW if p.decided else _OLD, _PAIRED, stages)
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize("policy", [BOUNDARY, _PAIRED])
+def test_stand_in_rename_models(ext4_volume, rollback, policy):
+    rec = (_rolled_back(ext4_volume, POINTER_EFFECT) if rollback else _recorded(ext4_volume, "known-halts"))
+    stages = {e + "-started" for e in EFFECTS[1:4]}
+    if rollback:
+        stages.update(e + "-undo_started" for e in EFFECTS[1:4])
+    else:
+        stages.add("pointer-started")
+    report = _exercise(
+        rec, f"stand-in-{policy.rename_model}-{'undo' if rollback else 'apply'}", publisher.read_pointer,
+        _no_pointer if rollback else lambda p: NEXT if p.decided else publisher.SEED_POINTER,
+        policy, stages if policy == _PAIRED else set(),
+    )
+    if policy == BOUNDARY:
+        assert not report.check_pin(UNDONE_CREATES if rollback else KNOWN_HALTS)

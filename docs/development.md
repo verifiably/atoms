@@ -128,11 +128,41 @@ assert report.verdict == "zero-violation"
 - **The patcher** must be made for the call. `record` and `sweep` undo every patch on it, the
   caller's included, by calling `patcher.undo()`; pass a new `pytest.MonkeyPatch()`, never a shared
   fixture.
-- **The policy** sweeps every subset of the pending writes at each cut, up to `pending_cap`.
+- **The default policy** sweeps every subset of the pending writes at each cut, up to `pending_cap`.
   `pre_record="boundary"` narrows only the cuts before the act's `prepared` commit, to the subsets
   with none, all, each one alone and each one absent, and the report counts what it left out.
   Bystanders are never cut: they keep their live state through the whole sweep, so a sweep says
   nothing about a crash that leaves one of them half written.
+
+### Rename policies
+
+`CutPolicy(rename_model="independent")` keeps each pending key separate, including
+both halves of every rename. Use this default for adversarial regression checks.
+`rename_model="ext4-jbd2"` requires a recording. From the prepared commit on,
+each successful same-parent exchange or no-clobber transfer between an effect's
+live name and its own staging or tombstone counts as one choice, forward or undo.
+Choose neither endpoint change or both. When an unflushed staging insertion
+precedes the rename, choose no change, insertion alone, or insertion followed by
+both changes. Replay the insertion where it occurred, before intervening data
+and mode units. Moves, work directories, chain entries, probes and file state keep
+their existing rules. The cap still counts the original transactional keys.
+Partial barriers, inconsistent inputs or ambiguous pairs raise `ValueError`.
+
+Both models run on test hosts. To claim the
+[ext4 bound](durability.md#same-directory-renames-in-the-persistence-cut-model),
+match the actual directories against the production allowlist and pass the matching
+entry to `atoms.persistence_cut.require_ext4_jbd2(entry)`. It raises
+`CapabilityUnavailable` outside the reviewed configurations. It grants no capability.
+
+`PositionIdentity.predecessors` lists reduced keys whose earlier insertion survives,
+separately from last-write survivors. A position and its representative cell retain
+the corresponding raw keys. Enumeration accounting and complete sweep reports
+include `rename_model` and `rename_cuts`. Each affected stage and offset records
+both keys, the optional predecessor, two excluded singleton masks and the legal
+choices per pair. The independent product minus removed plus added combinations
+equals the legal product, also the sum of structural skips, new cells and deduplicated
+positions. Pre-record omissions stay in `left_out`. These fields survive `to_json()`.
+A direct subset sweep reports a null model and no enumeration claim.
 
 ### Verdict
 

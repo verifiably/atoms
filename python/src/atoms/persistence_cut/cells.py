@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import itertools
 import math
+from collections import Counter
 from dataclasses import dataclass
 from typing import cast
 
+from atoms.persistence_cut.renames import PairCount, Rename, RenameCut, choices
 from atoms.persistence_cut.stages import Position, PositionLabels
 from atoms.persistence_cut.state import (
     Skip,
@@ -17,8 +18,8 @@ from atoms.persistence_cut.state import (
     apply_chosen,
     apply_survivors,
     apply_unit,
-    chosen_order,
     durable_state,
+    ordered_units,
     pending_keys_at,
     pending_with_positions,
     reverse_index,
@@ -125,6 +126,7 @@ class Cell:
     survivors: frozenset[UnitKey]
     state: WorldState
     positions: tuple[Position, ...] = ()
+    predecessors: frozenset[UnitKey] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -148,14 +150,18 @@ class SweepAccounting:
     probe_folded: int
     positions_covered: int
     left_out: dict[str, int]
+    rename_model: str = "independent"
+    rename_cuts: tuple[RenameCut, ...] = ()
 
 
 def _fold(
-    stream: Stream,
+    cut: int,
     base: WorldState,
     positioned: dict[tuple, tuple[int, Unit]],
     mandatory: frozenset[tuple],
     optional: frozenset[tuple],
+    predecessors: tuple[tuple[int, Unit], ...] = (),
+    required: frozenset[tuple] = frozenset(),
 ) -> tuple[str | None, frozenset[tuple]]:
     """One applicability pass, in true stream order, over `mandatory | optional` --
     CRITICAL 2: the *same* engine (`chosen_order`'s tie-break, `apply_unit`'s strict
@@ -171,23 +177,37 @@ def _fold(
     `apply_unit` never mutates on failure, so an excluded optional key leaves no trace
     for the units still to come.
     """
-    ordered = sorted(
-        ((key, positioned[key]) for key in mandatory | optional),
-        key=lambda item: (item[1][0], chosen_order(item[1][1].key)),
-    )
+    ordered = ordered_units(cut, positioned, mandatory | optional, predecessors)
     entries = dict(base.entries)
     modes = dict(base.modes)
     images = dict(base.images)
     reverse = reverse_index(entries)
     accepted: set[tuple] = set()
-    for key, (_, unit) in ordered:
+    for _, unit in ordered:
+        key = unit.key
         reason = apply_unit(unit, entries, modes, images, reverse, strict=True)
-        if key in mandatory:
+        if reason is not None and key in required:
+            raise ValueError(f"cut {cut}: required rename unit {key!r} failed: {reason}")
+        if key not in optional:
             if reason is not None:
                 return reason, frozenset()
         elif reason is None:
             accepted.add(key)
     return None, frozenset(accepted)
+
+
+def final_rename_state(stream: Stream, pairs: tuple[Rename, ...]) -> WorldState:
+    """Keep the complete terminal rename history, folding applicable churn around it."""
+    cut = len(stream.events)
+    base = durable_state(stream, cut)
+    positioned = pending_with_positions(stream, cut)
+    required = frozenset(key for pair in pairs for key in pair.keys)
+    earlier = tuple(pair.predecessor for pair in pairs if pair.predecessor is not None)
+    _, accepted = _fold(cut, base, positioned, required, frozenset(positioned) - required, earlier, required)
+    result = apply_chosen(base, stream, cut, positioned, required | accepted, earlier)
+    if isinstance(result, Skip):
+        raise ValueError(f"terminal rename replay disagrees with fold: {result.reason}")  # noqa: TRY004 - inconsistent replay
+    return result
 
 
 def _boundary_sizes(pending: int) -> list[int]:
@@ -202,6 +222,7 @@ def survivor_product(
     pending_cap: int = 12,
     labels: PositionLabels | None = None,
     boundary: bool = False,
+    renames: dict[int, tuple[Rename, ...]] | None = None,
 ) -> tuple[tuple[Cell, ...], SweepAccounting]:
     """Every reconstructible cell of `stream`, materialized (erratum 2 -- a pair, never
     an iterator): walk every cut index (the specification "an index into the recorded
@@ -237,7 +258,8 @@ def survivor_product(
     before the act's `prepared` commit, and only those, to four families of survivor
     subsets -- none, all, each key alone, each key absent -- with no cap there, and
     counts what that left out in `SweepAccounting.left_out`; from `prepared` on the full
-    powerset runs under the cap either way. A bare stream has no such commit, so
+    product runs under the original key cap either way. When supplied, `renames`
+    replaces only the axes of pending eligible pairs. A bare stream has no such commit, so
     `boundary` without `labels` raises `ValueError`.
     """
     if boundary and labels is None:
@@ -253,6 +275,7 @@ def survivor_product(
     skips: dict[str, int] = {}
     probe_folded = 0
     left_out: dict[str, int] = {}
+    rename_cuts = []
 
     for cut in range(0 if labels is None else labels.first_cut, len(stream.events) + 1):
         pending = pending_keys_at(stream, cut)
@@ -280,34 +303,58 @@ def survivor_product(
             sizes = list(range(len(transactional) + 1))
         base = durable_state(stream, cut)
         positioned = pending_with_positions(stream, cut)
-        for size in sizes:
-            for combo in itertools.combinations(transactional, size):
-                mandatory = frozenset(combo)
-                reason, accepted = _fold(stream, base, positioned, mandatory, probe_keys)
-                if reason is not None:
-                    skips[reason] = skips.get(reason, 0) + 1
-                    continue
-                survivors = mandatory | accepted
-                result = apply_chosen(base, stream, cut, positioned, survivors)
-                if isinstance(result, Skip):
-                    skips[result.reason] = skips.get(result.reason, 0) + 1
-                    continue
-                kept = cast("frozenset[UnitKey]", survivors)
-                position = (
-                    Position(cut, kept, None, False, None)
-                    if labels is None
-                    else labels.label(cut, kept, combo, transactional)
-                )
-                dedupe_key = (_tree_digest(result.tree), result.backup_id)
-                held = seen.get(dedupe_key)
-                if held is not None:
-                    deduped += 1
-                    positions[held].append(position)
-                    continue
-                seen[dedupe_key] = len(cells)
-                probe_folded += len(accepted)
-                cells.append(Cell(cut, kept, result))
-                positions.append([position])
+        pairs = () if renames is None else renames.get(cut, ())
+        required = frozenset(key for pair in pairs for key in pair.keys)
+        before_cells, before_deduped = len(cells), deduped
+        missed: Counter[str] = Counter()
+        for combo, earlier in choices(transactional, sizes, pairs):
+            mandatory = frozenset(combo)
+            reason, accepted = _fold(cut, base, positioned, mandatory, probe_keys, earlier, required)
+            if reason is not None:
+                missed[reason] += 1
+                continue
+            survivors = mandatory | accepted
+            result = apply_chosen(base, stream, cut, positioned, survivors, earlier)
+            if isinstance(result, Skip):
+                raise AssertionError(f"cut {cut}: replay disagrees with fold: {result.reason}")  # noqa: TRY004 - inconsistent replay
+            kept = cast("frozenset[UnitKey]", survivors)
+            prior = frozenset(UnitKey(unit.key) for _, unit in earlier)
+            position = (
+                Position(cut, kept, None, False, None)
+                if labels is None
+                else labels.label(cut, kept, combo, transactional, prior)
+            )
+            dedupe_key = (_tree_digest(result.tree), result.backup_id)
+            held = seen.get(dedupe_key)
+            if held is not None:
+                deduped += 1
+                positions[held].append(position)
+                continue
+            seen[dedupe_key] = len(cells)
+            probe_folded += len(accepted)
+            cells.append(Cell(cut, kept, result, predecessors=prior))
+            positions.append([position])
+
+        for reason, count in missed.items():
+            skips[reason] = skips.get(reason, 0) + count
+        new, repeated = len(cells) - before_cells, deduped - before_deduped
+        legal = sum(math.comb(len(transactional), size) for size in sizes)
+        if pairs:
+            assert labels is not None
+            stage, since = labels.stage_at(cut)
+            counts = tuple(
+                PairCount(labels.reduced(pair.live), labels.reduced(pair.scratch),
+                          labels.reduced(pair.scratch) if pair.predecessor else None,
+                          3 if pair.predecessor else 2)
+                for pair in pairs
+            )
+            independent = legal
+            whole = independent >> len(pairs)
+            legal = (independent >> (2 * len(pairs))) * math.prod(pair.choices for pair in counts)
+            rename_cuts.append(RenameCut(stage, cut - since, counts, independent, independent - whole,
+                                         legal - whole, legal, dict(missed), new, repeated))
+        if new + repeated + missed.total() != legal:
+            raise AssertionError(f"cut {cut}: incomplete survivor product")
 
     return tuple(
         dataclasses.replace(cell, positions=tuple(found)) for cell, found in zip(cells, positions, strict=True)
@@ -318,6 +365,8 @@ def survivor_product(
         probe_folded=probe_folded,
         positions_covered=sum(len(found) for found in positions),
         left_out=left_out,
+        rename_model="independent" if renames is None else "ext4-jbd2",
+        rename_cuts=tuple(rename_cuts),
     )
 
 
@@ -466,7 +515,7 @@ def complete_named_cell(cell: Cell, stream: Stream) -> Cell:
     )
     base = durable_state(stream, cell.cut)
     mandatory = frozenset(cell.survivors)
-    reason, accepted = _fold(stream, base, positioned, mandatory, optional)
+    reason, accepted = _fold(cell.cut, base, positioned, mandatory, optional)
     if reason is not None:
         raise KeyError(f"a named cell at cut {cell.cut} is unrepresentable: {reason}")
     survivors = mandatory | accepted

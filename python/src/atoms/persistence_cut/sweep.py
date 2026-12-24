@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from atoms.core.effects import occurrences
-from atoms.persistence_cut.cells import Cell, SweepAccounting, survivor_product
+from atoms.persistence_cut.cells import Cell, SweepAccounting, final_rename_state, survivor_product
 from atoms.persistence_cut.judge import Act, CellResult, RecoverySpy, run_cell, world_digest
 from atoms.persistence_cut.pin import HaltFacts, Unobserved, halt_facts, pin_mismatches, staging_creation_mode
 from atoms.persistence_cut.projection import inspect
 from atoms.persistence_cut.rebuild import reconstruct
+from atoms.persistence_cut.renames import RenameCut, pending_renames
 from atoms.persistence_cut.stages import (
     PREPARED,
     SEED,
@@ -63,13 +64,16 @@ class CutPolicy:
     recovery has nothing of it to decide: `full` is the full powerset there too, and
     `boundary` is the subsets with no survivor, every survivor, each key alone and each
     key absent, whatever the width, with the number left out counted. From `prepared` on
-    the full powerset runs under the cap in both.
+    the selected rename model runs under the original key cap in both.
     """
 
     pending_cap: int = 12
     pre_record: Literal["full", "boundary"] = "full"
+    rename_model: Literal["independent", "ext4-jbd2"] = "independent"
 
     def __post_init__(self) -> None:
+        if self.rename_model not in ("independent", "ext4-jbd2"):
+            raise ValueError(f"unknown rename_model: {self.rename_model!r}")
         if self.pre_record not in _PRE_RECORD:
             raise ValueError(f"pre_record is one of {_PRE_RECORD}, not {self.pre_record!r}")
 
@@ -92,6 +96,8 @@ def enumerate_cells(
     """
     boundary = policy.pre_record == "boundary"
     if isinstance(source, Stream):
+        if policy.rename_model != "independent":
+            raise ValueError("the ext4-jbd2 model requires a labelled recording")
         return survivor_product(source, pending_cap=policy.pending_cap, boundary=boundary)
     labels = PositionLabels(
         source.stream,
@@ -100,8 +106,13 @@ def enumerate_cells(
         source.stages,
         source.decision_position,
         source.first_cut,
+        match_parent=policy.rename_model == "ext4-jbd2",
     )
-    return survivor_product(source.stream, pending_cap=policy.pending_cap, labels=labels, boundary=boundary)
+    renames = None
+    if policy.rename_model == "ext4-jbd2":
+        renames = pending_renames(source.stream, source.txid, source.effects, labels.record_cut)
+    return survivor_product(source.stream, pending_cap=policy.pending_cap, labels=labels,
+                            boundary=boundary, renames=renames)
 
 
 # --- where a cell is rebuilt -----------------------------------------------------------------
@@ -292,6 +303,8 @@ class SweepReport:
     unobserved: tuple[Unobserved, ...] = ()
     residue: tuple[Residue, ...] = ()
     tier: str = "model"
+    rename_model: str | None = None
+    rename_cuts: tuple[RenameCut, ...] = ()
 
     @property
     def verdict(self) -> str:
@@ -348,6 +361,7 @@ class SweepReport:
                 "offset": found.offset,
                 "survivors": [list(key) for key in found.survivors],
                 "pending": [list(key) for key in found.pending],
+                "predecessors": [list(key) for key in found.predecessors],
             }
 
         def position(found: Position) -> dict[str, object]:
@@ -371,6 +385,7 @@ class SweepReport:
             "designated_failures",
         ):
             document[name] = list(getattr(self, name))
+        document["rename_cuts"] = _plain(document["rename_cuts"])
         document["verdict"] = self.verdict
         document["stages"] = [dataclasses.asdict(stage) for stage in self.stages]
         document["consumer_disagreements"] = [
@@ -409,8 +424,14 @@ def _plain(value: object) -> object:
 
 def with_accounting(report: SweepReport, accounting: SweepAccounting) -> SweepReport:
     """`report` carrying the accounting of the enumeration its cells came from."""
+    # Synthetic sweeps can append named move cells with no positions.
+    if (report.cells < accounting.cells or report.positions_covered != accounting.positions_covered
+            or accounting.positions_covered != accounting.cells + accounting.deduped):
+        raise ValueError("incomplete enumeration coverage")
     return dataclasses.replace(
         report,
+        rename_model=accounting.rename_model if report.cells == accounting.cells else None,
+        rename_cuts=accounting.rename_cuts,
         deduped=accounting.deduped,
         skips=dict(accounting.skips),
         probe_folded=accounting.probe_folded,
@@ -642,7 +663,7 @@ def sweep_cells(
 
 
 def check_recording(
-    recording: Recording, roots: CellRoots, *, storage, allowlist
+    recording: Recording, roots: CellRoots, *, storage, allowlist, policy: CutPolicy = DEFAULT_POLICY
 ) -> Mapping[str, tuple]:
     """Check that `recording` rebuilds to the live worlds it recorded, and return the
     projection of every record its seed held, by txid.
@@ -680,7 +701,12 @@ def check_recording(
         )
 
     end = len(stream.events)
-    final = apply_survivors(durable_state(stream, end), stream, end, maximal_survivors(stream, end))
+    pairs = ()
+    if policy.rename_model == "ext4-jbd2":
+        prepared = stream.commit_index(PREPARED) + 1
+        pairs = pending_renames(stream, recording.txid, recording.effects, prepared).get(end, ())
+    final = (final_rename_state(stream, pairs) if pairs else
+             apply_survivors(durable_state(stream, end), stream, end, maximal_survivors(stream, end)))
     if isinstance(final, Skip):
         raise RecordingRefused(
             f"{name}: the end of the recording cannot be rebuilt with every pending unit "
@@ -750,8 +776,12 @@ def sweep(
     cell_roots = in_place_roots(recording) if roots is None else fresh_roots(
         roots, workspace=recording.workload.workspace
     )
-    earlier = check_recording(recording, cell_roots, storage=storage, allowlist=allowlist)
+    earlier = check_recording(recording, cell_roots, storage=storage, allowlist=allowlist, policy=policy)
     cells, accounting = enumerate_cells(recording, policy=policy)
+    identities = {p.identity for cell in cells for p in cell.positions}
+    if (None in identities or len(identities) != accounting.positions_covered
+            or len(cells) != accounting.cells):
+        raise ValueError("missing or duplicate position identity")
     report = sweep_cells(
         recording.stream,
         cells,

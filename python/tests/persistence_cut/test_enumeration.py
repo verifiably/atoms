@@ -561,3 +561,11 @@ def test_identities_from_prepared_hold_across_recordings(ext4_volume):
     # From `prepared` on they are equal, in equal order.
     assert first_from and first_from == second_from
     assert [stage.name for stage in first.stages] == [stage.name for stage in second.stages]
+
+
+def test_rename_model_requires_a_recording_and_known_policy():
+    assert CutPolicy().rename_model == "independent"
+    with pytest.raises(ValueError, match="rename_model"):
+        CutPolicy(rename_model="atomic")  # pyright: ignore[reportArgumentType] - reject malformed input
+    with pytest.raises(ValueError, match="recording"):
+        enumerate_cells(Stream(), policy=CutPolicy(rename_model="ext4-jbd2"))

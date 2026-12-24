@@ -13,11 +13,14 @@ import pytest
 
 from atoms.core.recovery import JournalState, TransactionState
 from atoms.persistence_cut import Cell, CutRoot, Recording, RecordingRefused, enumerate_cells
-from atoms.persistence_cut.judge import CellResult
+from atoms.persistence_cut.judge import CellResult, world_digest
+from atoms.persistence_cut.recorder import RecordingCutBackend
 from atoms.persistence_cut.sabotage import Designated, Sabotage, designated_cell
+from atoms.persistence_cut.stages import derive_stages
 from atoms.persistence_cut.stream import Mutation
 from atoms.persistence_cut.sweep import SweepReport, check_recording, in_place_roots
 from tests.persistence_cut import publisher
+from tests.persistence_cut.test_enumeration import _recorded
 from tests.persistence_cut.test_sweep import (
     BOUNDARY,
     FILES,
@@ -26,6 +29,7 @@ from tests.persistence_cut.test_sweep import (
     module_volume,
     recorded,
     stage_position,
+    sweep_module,
     swept,
     swept_cells,
 )
@@ -401,3 +405,49 @@ def test_an_earlier_record_changed_by_the_second_entry_is_a_second_pass_violatio
     assert len(report.second_pass_violations) == 1
     assert seed_txid in report.second_pass_violations[0]
     assert report.verdict == "violation"
+
+
+@pytest.mark.parametrize(("operation", "variant", "prior"), [
+    ("exchange", "known-halts", publisher.SEED_POINTER),
+    ("transfer_noclobber", "clean", None),
+])
+def test_terminal_pending_rename_checks_live_digest(ext4_volume, monkeypatch, operation, variant, prior):
+    snapshots = []
+    roots = []
+    original = getattr(RecordingCutBackend, operation)
+
+    def capture(backend, *args):
+        original(backend, *args)
+        if publisher.POINTER in args:
+            root, = roots
+            snapshots.append((len(backend._stream.events), world_digest(root.project_root, root.metadata_root)))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RecordingCutBackend, operation, capture)
+        rec = _recorded(ext4_volume, variant, files={}, before=lambda root, _: roots.append(root))
+    (end, digest), = snapshots
+    del rec.stream.events[end:]
+    prefix = dataclasses.replace(rec, final_digest=digest, decision_position=None,
+                                 stages=derive_stages(rec.stream, rec.txid))
+    if operation == "exchange":
+        with pytest.raises(RecordingRefused, match="final world"):
+            swept(prefix)
+    policy = dataclasses.replace(BOUNDARY, rename_model="ext4-jbd2")
+    with pytest.raises(RecordingRefused, match="final world"):
+        swept(dataclasses.replace(prefix, final_digest="bad"), policy=policy)
+    report = swept(prefix, policy=policy, expect=lambda _: prior)
+    assert report.verdict == "zero-violation"
+    assert report.rename_cuts[-1].stage == "pointer-started"
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_incomplete_rename_enumeration_cannot_claim_a_model(ext4_volume, monkeypatch, duplicate):
+    rec = _recorded(ext4_volume, "known-halts", files={})
+    policy = dataclasses.replace(BOUNDARY, rename_model="ext4-jbd2")
+    cells, counts = enumerate_cells(rec, policy=policy)
+    first, *rest = cells
+    wrong = (rest[0].positions[0],) if duplicate else ()
+    bad = dataclasses.replace(first, positions=wrong + first.positions[1:])
+    monkeypatch.setattr(sweep_module, "enumerate_cells", lambda *a, **kw: ((bad, *rest), counts))
+    with pytest.raises(ValueError, match="position"):
+        swept(rec, policy=policy)

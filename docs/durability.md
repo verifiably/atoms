@@ -106,6 +106,28 @@ or whole. The first file is whole from the start of the second item's work,
 and both are whole from the return mark before unmount. The three workload
 summaries are separate from the certification record.
 
+## Same-directory renames in the persistence-cut model
+
+The optional `ext4-jbd2` model assumes that a successful rename on a healthy volume,
+after journal replay with flushes honored, contributes both name updates or neither.
+The boundary is Linux 7.3.6-arch1-1, backend linux-4, ext4 with a full journal and
+fast_commit off, async, barrier=1, commit=5, data=ordered, compat 0x3c, incompat
+0x246 or 0x2c6, ro_compat 0x46b and storage flush-honoring-disk.v1.
+[ext4 rename and exchange](https://github.com/gregkh/linux/blob/v7.3.6/fs/ext4/namei.c#L3669-L3985)
+update the names under a single journal handle.
+[JBD2 waits for updates](https://github.com/gregkh/linux/blob/v7.3.6/fs/jbd2/commit.c#L431-L455)
+and [replays committed transactions](https://docs.kernel.org/filesystems/ext4/journal.html).
+Runtime rename probes alone cannot establish this assumption. It says nothing about
+failed operations, unflushed file data, other names or other platforms. Extending it
+to another configuration requires a separate evidence review.
+
+The [consumer sweep](development.md#consumer-path-persistence-cuts) uses this assumption
+only for the effect's own live and staging or tombstone names. Production admission
+and the nine physical scenarios are unchanged. Neither caught workload tests undo
+of a completed file creation, deletion or replacement. Physical certification still
+requires no halt. A historical count of zero violations alone cannot prove that no
+guest halted.
+
 ## Crash-certification matrix
 
 A `(VolumeConfiguration, StorageProfile)` tuple may be added to `CERTIFIED_ALLOWLIST` only after

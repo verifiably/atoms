@@ -237,24 +237,34 @@ def chosen_order(key: tuple) -> tuple:
     return (0 if key[0] == "entry" else 1, key)
 
 
+def ordered_units(
+    cut: int,
+    positioned: dict[tuple, tuple[int, Unit]],
+    survivors: frozenset[tuple],
+    predecessors: tuple[tuple[int, Unit], ...],
+) -> list[tuple[int, Unit]]:
+    """Replay each version at its own event, even when two versions share a key."""
+    chosen = list(predecessors)
+    for key in survivors:
+        if key not in positioned:
+            raise KeyError(f"not a pending key at cut {cut}: {key!r}")
+        chosen.append(positioned[key])
+    return sorted(chosen, key=lambda item: (item[0], chosen_order(item[1].key)))
+
+
 def apply_chosen(
     state: WorldState,
     stream: Stream,
     cut: int,
     positioned: dict[tuple, tuple[int, Unit]],
     survivors: frozenset[tuple],
+    predecessors: tuple[tuple[int, Unit], ...] = (),
 ) -> WorldState | Skip:
     """`apply_survivors`'s engine, taking an already-computed `positioned` (Important
     4: `enumerate_cells` computes `pending_with_positions` once per cut and shares it
     across every combo's applicability pass and its final `WorldState`, rather than
     recomputing an O(events) replay per combo)."""
-    chosen: list[tuple[int, Unit]] = []
-    for key in survivors:
-        found = positioned.get(key)
-        if found is None:
-            raise KeyError(f"not a pending key at cut {cut}: {key!r}")
-        chosen.append(found)
-    chosen.sort(key=lambda item: (item[0], chosen_order(item[1].key)))
+    chosen = ordered_units(cut, positioned, survivors, predecessors)
 
     entries = dict(state.entries)
     modes = dict(state.modes)
@@ -271,7 +281,8 @@ def apply_chosen(
 
 
 def apply_survivors(
-    state: WorldState, stream: Stream, cut: int, survivors: frozenset[tuple]
+    state: WorldState, stream: Stream, cut: int, survivors: frozenset[tuple],
+    predecessors: frozenset[tuple] = frozenset(),
 ) -> WorldState | Skip:
     """Apply the chosen pending keys **in stream order** against `state`'s durable tree. Every key must be pending at `cut` -- `pending_keys_at(stream, cut)`
     is the closed universe callers choose subsets from; a key outside it is a caller
@@ -282,7 +293,9 @@ def apply_survivors(
     name anywhere -- makes the whole subset unrepresentable: returns `Skip(reason)`
     immediately, without partially applying the rest.
     """
-    return apply_chosen(state, stream, cut, pending_with_positions(stream, cut), survivors)
+    positioned = pending_with_positions(stream, cut)
+    earlier = tuple(pending_with_positions(stream, positioned[key][0])[key] for key in predecessors)
+    return apply_chosen(state, stream, cut, positioned, survivors, earlier)
 
 
 def maximal_survivors(stream: Stream, cut: int) -> frozenset[tuple]:
