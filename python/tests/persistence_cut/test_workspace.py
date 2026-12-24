@@ -12,7 +12,13 @@ import pytest
 
 from atoms.persistence_cut import Workspace, WorkspaceRefused, allocate_workspace
 from atoms.persistence_cut import workspace as workspace_module
-from atoms.persistence_cut.workspace import MARKER_NAME, verify_workspace
+from atoms.persistence_cut.workspace import (
+    MARKER_NAME,
+    DirectoryIdentity,
+    held_directories,
+    hold_directories,
+    verify_workspace,
+)
 
 
 def test_allocation_makes_a_new_private_directory_holding_only_its_marker(ext4_volume):
@@ -153,3 +159,35 @@ def test_a_workspace_is_valid_only_in_the_process_that_allocated_it(ext4_volume,
 
     with pytest.raises(WorkspaceRefused, match="process"):
         verify_workspace(workspace)
+
+
+def test_a_refused_hold_keeps_no_directory_open(ext4_volume, monkeypatch):
+    """A root swapped before it is held is refused, and what was opened to see that is
+    closed: the directory already accepted as well as the one that was refused."""
+    workspace = allocate_workspace(ext4_volume)
+    project, metadata = workspace.path / "project", workspace.path / "metadata"
+    project.mkdir()
+    metadata.mkdir()
+    info = project.stat()
+    held = {
+        project: DirectoryIdentity(info.st_dev, info.st_ino),
+        metadata: DirectoryIdentity(info.st_dev, info.st_ino),
+    }
+    opened: list[int] = []
+    hold = workspace_module._hold
+
+    def noting(directory):
+        found = hold(directory)
+        opened.append(found.descriptor)
+        return found
+
+    monkeypatch.setattr(workspace_module, "_hold", noting)
+
+    with pytest.raises(WorkspaceRefused, match="metadata is not the directory"):
+        hold_directories(workspace, held)
+
+    assert len(opened) == 2
+    for descriptor in opened:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+    assert held_directories(workspace) == {}

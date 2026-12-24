@@ -27,7 +27,9 @@ from atoms.core.recovery import (
     HaltReason,
     IdentityRelation,
     JournalState,
+    ObservedContended,
     ObservedInaccessible,
+    ObservedUnrecognized,
     OperatorAction,
     TransactionState,
 )
@@ -815,3 +817,19 @@ def test_an_entry_that_is_not_a_file_carries_its_kind_alone():
         ("live", LeafState("symlink"), None),
         ("staging", LeafState("directory"), None),
     ]
+
+
+@pytest.mark.parametrize(
+    ("state", "kind"),
+    [
+        pytest.param(ObservedUnrecognized(st_mode=0o010600), "unrecognized", id="unrecognized"),
+        pytest.param(ObservedContended(), "contended", id="contended"),
+        pytest.param(ObservedInaccessible(), "inaccessible", id="inaccessible"),
+    ],
+)
+def test_an_entry_the_engine_could_not_model_carries_its_kind_alone(state, kind):
+    facts = _halted(REPLACES, OLD, state, build=EXACT).facts
+
+    assert isinstance(facts, HaltFacts)
+    [staging] = [entry for entry in facts.observed if entry.slot == "staging"]
+    assert (staging.state, staging.build_relation) == (LeafState(kind), None)
