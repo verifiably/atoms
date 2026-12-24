@@ -45,6 +45,7 @@ from atoms.persistence_cut.sweep import (
     sweep_cells,
 )
 from atoms.store.errors import MetadataStoreInvalid
+from atoms.store.workspace import WORK_PARENT
 from tests.fs_support import ext4_volume_or_skip_reason
 from tests.persistence_cut import publisher
 
@@ -570,6 +571,103 @@ def test_a_state_without_a_record_filed_after_prepared_is_a_side_failure(volume)
     assert len(report.side_assertion_failures) == 1
     assert "holds no record of the act" in report.side_assertion_failures[0]
     assert "at or after" in report.side_assertion_failures[0]
+    assert report.verdict == "violation"
+
+
+def _over_a_halt(root: CutRoot) -> str | None:
+    """A reader that answers with the pointer it can still see where recovery halted."""
+    try:
+        return publisher.read_pointer(root)
+    except TransactionHalted:
+        return None
+
+
+def test_a_reader_that_answers_over_a_halt_is_a_violation(volume):
+    """The answer is what the position is owed, and recovery halted: the value is no
+    observation, and the halt stays listed with its facts."""
+    recording = recorded(volume)
+    cell, corrupt = _halting_cell(recording)
+
+    honest = swept_cells(recording, (cell,), after_rebuild=corrupt)
+    report = swept_cells(recording, (cell,), observe=_over_a_halt, after_rebuild=corrupt)
+
+    assert honest.verdict == "inconclusive"
+    assert report.halted_cells == report.plan_halted_cells == 1
+    assert [(entry.identity, entry.cut, entry.kind, entry.facts) for entry in report.unobserved] == [
+        (entry.identity, entry.cut, entry.kind, entry.facts) for entry in honest.unobserved
+    ]
+    assert len(report.side_assertion_failures) == 1
+    assert "recovery halted" in report.side_assertion_failures[0]
+    assert report.verdict == "violation"
+
+
+def test_a_reader_that_answers_over_a_halt_only_on_its_second_entry_is_a_violation(volume):
+    recording = recorded(volume)
+    cell, corrupt = _halting_cell(recording)
+    entries: list[None] = []
+
+    def second_only(root: CutRoot) -> str | None:
+        entries.append(None)
+        return publisher.read_pointer(root) if len(entries) == 1 else _over_a_halt(root)
+
+    report = swept_cells(recording, (cell,), observe=second_only, after_rebuild=corrupt)
+
+    assert len(entries) == 2 and report.halted_cells == 1
+    assert report.second_pass_violations == ()
+    assert ["on the second entry, recovery halted" in failure for failure in report.side_assertion_failures] == [True]
+    assert report.verdict == "violation"
+
+
+def _replace_the_work_directory(project_root: Path, metadata_root: Path) -> None:
+    """Another directory where the store works, holding what the first did: recovery halts
+    on the approved topology, before it classifies anything."""
+    approved, aside = metadata_root / WORK_PARENT, metadata_root / "aside"
+    # The new directory is made while the old one still holds its inode.
+    approved.rename(aside)
+    approved.mkdir(mode=0o700)
+    for held in aside.iterdir():
+        held.rename(approved / held.name)
+    aside.rmdir()
+
+
+def test_a_reader_that_answers_over_a_halt_before_classification_is_a_violation(volume):
+    recording = recorded(volume)
+    cell = cells_at(recording, "file-1-started")[0]
+
+    honest = swept_cells(recording, (cell,), after_rebuild=_replace_the_work_directory)
+    report = swept_cells(
+        recording, (cell,), observe=_over_a_halt, after_rebuild=_replace_the_work_directory
+    )
+
+    assert (honest.verdict, honest.assembly_halted_cells) == ("inconclusive", 1)
+    assert report.assembly_halted_cells == 1
+    assert [(entry.identity, entry.kind) for entry in report.unobserved] == [
+        (entry.identity, entry.kind) for entry in honest.unobserved
+    ]
+    assert any("recovery halted" in failure for failure in report.side_assertion_failures)
+    assert report.verdict == "violation"
+
+
+def test_a_reader_that_reports_a_halt_as_a_refusal_is_a_violation(volume):
+    """The world does hold a leaf the reader is denied, so the refusal looks explained."""
+    recording = recorded(volume)
+    cell, corrupt = _halting_cell(recording)
+
+    def deny_and_corrupt(project_root: Path, metadata_root: Path) -> None:
+        corrupt(project_root, metadata_root)
+        (project_root / "unrelated").write_bytes(b"")
+        os.chmod(project_root / "unrelated", 0)
+
+    def refusing(root: CutRoot) -> str | None:
+        try:
+            return publisher.read_pointer(root)
+        except TransactionHalted:
+            raise PermissionError(errno.EACCES, "denied") from None
+
+    report = swept_cells(recording, (cell,), observe=refusing, after_rebuild=deny_and_corrupt)
+
+    assert (report.halted_cells, report.refused_cells) == (1, 0)
+    assert any("recovery halted" in failure for failure in report.side_assertion_failures)
     assert report.verdict == "violation"
 
 

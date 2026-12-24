@@ -26,7 +26,7 @@ from atoms.persistence_cut import (
     record,
 )
 from atoms.persistence_cut import workspace as workspace_module
-from atoms.persistence_cut.judge import world_digest
+from atoms.persistence_cut.judge import world_digest, world_tree
 from atoms.persistence_cut.recorder import (
     BYSTANDER,
     ROOT,
@@ -37,7 +37,8 @@ from atoms.persistence_cut.recorder import (
     snapshot_seed,
 )
 from atoms.persistence_cut.sabotage import Sabotage
-from atoms.persistence_cut.stream import Commit, Mutation, Seed, Stream
+from atoms.persistence_cut.state import durable_state
+from atoms.persistence_cut.stream import DB_FAMILY, Commit, Mutation, Seed, Stream
 from atoms.persistence_cut.workspace import DirectoryIdentity, held_directories
 from atoms.store.connection import Store
 from tests.persistence_cut import publisher
@@ -770,7 +771,7 @@ def test_a_refused_recording_keeps_no_directory_open(ext4_volume, monkeypatch):
     with pytest.raises(RecordingRefused, match="committed no transaction"):
         _record(_stand_in(workspace, root, bystander, variant="clean", act=act))
 
-    assert still_open == [True, True], "the root's directories were not held during the act"
+    assert still_open == [True] * 4, "the root's and the bystander's directories were not held during the act"
     for descriptor in opened:
         with pytest.raises(OSError):
             os.fstat(descriptor)
@@ -787,6 +788,41 @@ def test_a_refused_recording_leaves_an_earlier_one_of_the_same_root_held(ext4_vo
 
     assert held_directories(workspace) == held and set(held) == {root.project_root, root.metadata_root}
     assert workspace.discard() == (bystander.project_root, bystander.metadata_root)
+
+
+# --- project files that share the store's names ------------------------------------------
+
+
+@pytest.mark.parametrize("name", DB_FAMILY)
+def test_a_seeded_project_file_named_like_the_stores_database_is_in_every_world(ext4_volume, name):
+    workspace, root, bystander = _seeded(ext4_volume, "clean")
+    (root.project_root / name).write_bytes(b"the consumer's own")
+
+    recording = _record(_stand_in(workspace, root, bystander, variant="clean"))
+
+    stream = recording.stream
+    for cut in (recording.first_cut, len(stream.events)):
+        tree = durable_state(stream, cut).tree
+        assert tree[f"project/{name}"][1] == b"the consumer's own"
+        assert not {f"metadata/{member}" for member in DB_FAMILY} & set(tree)
+    before = world_digest(root.project_root, root.metadata_root)
+    assert f"project/{name}" in world_tree(root.project_root, root.metadata_root)
+    (root.project_root / name).write_bytes(b"changed")
+    assert world_digest(root.project_root, root.metadata_root) != before
+
+
+@pytest.mark.parametrize("files", [{"atoms.db": b"nested"}, {"a.txt": b"alpha", "atoms.db": b"at the top"}], ids=["nested", "top"])
+def test_a_published_file_named_like_the_stores_database_is_recorded(ext4_volume, files):
+    workspace, root, bystander = _seeded(ext4_volume, "clean")
+
+    def act(backend):
+        return publisher.publish(backend, root, bystander, files, NEXT, variant="clean")
+
+    recording = _record(_stand_in(workspace, root, bystander, variant="clean", act=act))
+
+    tree = durable_state(recording.stream, len(recording.stream.events)).tree
+    published = [value[1] for path, value in tree.items() if path.startswith("project/") and path.endswith("/atoms.db")]
+    assert published == [files["atoms.db"]]
 
 
 # --- the patcher and the arguments ---------------------------------------------------

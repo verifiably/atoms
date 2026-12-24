@@ -79,15 +79,16 @@ def world_digest(project_root: str | Path, metadata_root: str | Path) -> str:
     kind, mode, content hash, symlink target, and hard-link-group structure.
 
     `.#~chain` is **included** -- unlike `snapshot_seed`'s bootstrap scope, chain
-    reconciliation is under test here. The DB family is **excluded**: the store's
-    durable state is compared by backup identity, never by file bytes,
-    and no `-wal`/`-shm`/`-journal` file is ever replayed.
+    reconciliation is under test here. The DB family directly under the metadata root is
+    **excluded**: the store's durable state is compared by backup identity, never by file
+    bytes, and no `-wal`/`-shm`/`-journal` file is ever replayed. A file of one of those
+    names anywhere else is an ordinary file and is digested.
     """
     entries: list[tuple[str, str, int | None, str | None, str | None, tuple[int, int] | None]] = []
     groups: dict[tuple[int, int], list[str]] = {}
     for label, root in (("project", Path(project_root)), ("metadata", Path(metadata_root))):
         for path, info in _walk_lstat(root):
-            if path.parent == root and path.name in DB_FAMILY:
+            if label == "metadata" and path.parent == root and path.name in DB_FAMILY:
                 continue
             rel = f"{label}/{path.relative_to(root).as_posix()}"
             if stat.S_ISLNK(info.st_mode):
@@ -130,7 +131,7 @@ class CellResult:
     `agrees` is the recovery model comparison's answer, and is `True` when the comparison did not
     apply (no durable record, or a refusal that never reached the classifier) -- read
     `counts["classified"]` to tell "agreed" from "not compared". `halted` is true when
-    the lease entry ended in `TransactionHalted`, which is *not* a disagreement: the specification "cells where the recovery model halts assert the halt agrees and is preserved".
+    recovery at the lease entry raised `TransactionHalted`, whatever the hook made of it, which is *not* a disagreement: the specification "cells where the recovery model halts assert the halt agrees and is preserved".
 
     `projection`/`model_projection` are the durable and reduced projections (the specification
     widened shape: state, commit decision, rollback result, halt diagnostic, journals,
@@ -183,7 +184,7 @@ def world_tree(project_root: str | Path, metadata_root: str | Path) -> WorldTree
     groups: dict[tuple[int, int], list[str]] = {}
     for label, root in (("project", Path(project_root)), ("metadata", Path(metadata_root))):
         for path, info in _walk_lstat(root):
-            if path.parent == root and path.name in DB_FAMILY:
+            if label == "metadata" and path.parent == root and path.name in DB_FAMILY:
                 continue
             rel = f"{label}/{path.relative_to(root).as_posix()}"
             if stat.S_ISLNK(info.st_mode):
@@ -330,16 +331,20 @@ def _call(observe: Callable[[], object]) -> Outcome:
 
 
 class RecoverySpy:
-    """Every classification that lease-entry recovery makes while this is installed.
+    """Every classification that lease-entry recovery makes, and every halt it raises,
+    while this is installed.
 
     Installed on `atoms.coordinator.recover.classify_recovery`, the name `recover.resolve`
-    calls once per resolution: the commit and execute routes hold their own bindings for
-    the originating command, and patching those would capture nothing of a recovery at
-    entry. `patcher` is anything with `setattr` and `undo`; undoing it removes the spy.
+    calls once per resolution, and on `recover.TransactionHalted`, the name it raises every
+    halt by, before classification or after it: the commit and execute routes hold their
+    own bindings for the originating command, and patching those would capture nothing of a
+    recovery at entry. `patcher` is anything with `setattr` and `undo`; undoing it removes
+    the spy.
     """
 
     def __init__(self, patcher) -> None:
         self._captured: list[tuple] = []
+        self._halts: list[TransactionHalted] = []
         classify = recover.classify_recovery
 
         def capture(snapshot):
@@ -347,12 +352,40 @@ class RecoverySpy:
             self._captured.append((snapshot, plan))
             return plan
 
+        def halted(diagnostic):
+            halt = TransactionHalted(diagnostic)
+            self._halts.append(halt)
+            return halt
+
         patcher.setattr(recover, "classify_recovery", capture)
+        patcher.setattr(recover, "TransactionHalted", halted)
 
     def drain(self) -> list[tuple]:
         """The `(snapshot, plan)` of each classification since the last drain."""
         captured, self._captured = self._captured, []
         return captured
+
+    def drain_halts(self) -> list[TransactionHalted]:
+        """Each halt recovery raised since the last drain."""
+        halts, self._halts = self._halts, []
+        return halts
+
+
+def _call_under(spy: RecoverySpy, observe: Callable[[], object]) -> tuple[Outcome, str | None]:
+    """How one call of the hook ended, and what it hid if recovery halted under it.
+
+    A halt ends the entry: nothing of the root may be read past it. So a hook that
+    returned a value, or raised an access refusal, over a halt recovery raised has
+    observed nothing. The outcome is then the halt itself, as an honest hook would have
+    ended, and the second value says what the hook gave instead.
+    """
+    spy.drain_halts()
+    outcome = _call(observe)
+    halts = spy.drain_halts()
+    if not halts or outcome.kind in (HALT, FAILED):
+        return outcome, None
+    gave = f"returned {outcome.value!r}" if outcome.kind == OBSERVED else f"raised the refusal {outcome.reason}"
+    return hook_outcome(halts[0]), f"recovery halted and the hook {gave}: {halts[0]}"
 
 
 @dataclass(frozen=True)
@@ -520,7 +553,9 @@ def run_cell(
 
     A cell whose hook **halted** is not observed. A halt that arrived through the
     classifier must agree with the recovery model's fixed point; one raised before
-    classification must have been frozen durably in the record.
+    classification must have been frozen durably in the record. The halt is read from
+    recovery, not only from the hook: a hook that returns a value or raises a refusal over
+    one is judged as halted, and hiding it is a side-assertion failure.
 
     A cell whose reconstructed world denies the engine access to one of its own leaves
     (a **refusal**) asserts determinism only: the second pass must refuse identically and
@@ -570,7 +605,7 @@ def run_cell(
 
     failures: list[str] = []
     spy.drain()
-    first = _call(observe)
+    first, hidden = _call_under(spy, observe)
     captured = spy.drain()
     if first.kind == FAILED:
         counts["failed"] = 1
@@ -585,6 +620,8 @@ def run_cell(
                 f"the hook raised {first.reason}, which is neither a halt nor an access refusal",
             ),
         )
+    if hidden is not None:
+        failures.append(hidden)
     refusal = first.reason if first.kind == REFUSAL else None
     halted = first.kind == HALT
     if refusal is not None:
@@ -605,7 +642,7 @@ def run_cell(
     digest = world_digest(project_root, metadata_root)
 
     if refusal is not None:
-        second = _call(observe)
+        second, _hidden = _call_under(spy, observe)
         violation = (
             None
             if second.kind == REFUSAL
@@ -742,7 +779,9 @@ def run_cell(
 
     # --- the mandatory second pass --------------------------------------
     violation: str | None = None
-    second = _call(observe)
+    second, hidden_again = _call_under(spy, observe)
+    if hidden is None and hidden_again is not None:
+        failures.append(f"on the second entry, {hidden_again}")
     if second.kind != first.kind:
         violation = (
             f"the second pass ended {second.kind} ({second.reason}) where the first ended "

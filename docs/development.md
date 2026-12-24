@@ -117,9 +117,13 @@ assert report.verdict == "zero-violation"
 - **The workspace** bounds what a sweep may destroy. By default each state is rebuilt in place, at
   the recorded paths, because the store binds its root's path. Before every rebuild the harness
   checks that the workspace is the one this process allocated, that both directories of the root
-  are the ones it recorded or last rebuilt, and that no bystander overlaps them. A failed check
-  raises `WorkspaceRefused` before anything is removed. `workspace.discard()` runs the same checks,
-  removes the roots and returns whatever else it left there. A real root never belongs in one.
+  are the ones it recorded or last rebuilt, and that every bystander directory is the one that was
+  there when the recording began and overlaps neither. A failed check raises `WorkspaceRefused`
+  before anything is removed. A sweep given `roots` instead rebuilds each state in the absent or
+  empty directories that callable names, and removes them once the state is judged, under the same
+  rule: if either is no longer the directory it rebuilt in, nothing is removed.
+  `workspace.discard()` runs the workspace checks, removes the roots and returns whatever else it
+  left there. A real root never belongs in one.
 - **The patcher** must be made for the call. `record` and `sweep` undo every patch on it, the
   caller's included, by calling `patcher.undo()`; pass a new `pytest.MonkeyPatch()`, never a shared
   fixture.
@@ -137,7 +141,7 @@ assert report.verdict == "zero-violation"
 |---|---|
 | `zero-violation` | Every covered position was observed on both entries and matched `expect`, with no residue. |
 | `inconclusive` | Nothing contradicted `expect`, but some positions could not be observed: recovery halted as its model says it must, or refused access for an explained reason. Each is listed in `report.unobserved`. It certifies nothing. |
-| `violation` | A disagreement, a change on the second entry, a failed side check or residue at a path of an undecided act. |
+| `violation` | A disagreement, a change on the second entry, a failed side check or residue at a path of an undecided act. A reader that returns a value, or raises a refusal, where recovery halted is a failed side check: its answer is not an observation. |
 
 ### Pinning known unobserved positions
 

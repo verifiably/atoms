@@ -23,6 +23,7 @@ from atoms.persistence_cut import (
 )
 from atoms.persistence_cut import rebuild as rebuild_module
 from atoms.persistence_cut.judge import world_digest
+from atoms.persistence_cut.sweep import fresh_roots
 from atoms.persistence_cut.workspace import MARKER_NAME
 from tests.persistence_cut import publisher
 from tests.persistence_cut.test_sweep import FILES, NEXT, cells_at, recorded, swept, swept_cells
@@ -264,6 +265,47 @@ def test_a_bystander_moved_inside_the_root_after_recording_is_refused(ext4_volum
     assert _digest(root) == before
 
 
+@STEPS
+@pytest.mark.parametrize("which", ["project_root", "metadata_root"])
+def test_a_bystander_replaced_at_its_path_is_refused(ext4_volume, step, which):
+    """The bystander is moved into a directory the harness removes, and an ordinary
+    directory is made where it was: the path is there and overlaps nothing, and is not
+    the bystander."""
+    recording = recorded(ext4_volume)
+    root = recording.workload.root
+    bystander = recording.workload.bystanders[0]
+    sentinel = _sentinel(bystander.project_root)
+    inside = getattr(root, which) / "bystander"
+    os.rename(bystander.project_root, inside)
+    bystander.project_root.mkdir()
+    before = _digest(root)
+
+    _refused(step, recording, "bystander")
+
+    assert (inside / sentinel.name).read_bytes() == SENTINEL
+    assert _digest(root) == before
+
+
+def test_a_bystander_replaced_during_the_act_is_refused(ext4_volume):
+    workspace = allocate_workspace(ext4_volume)
+    root, bystander = publisher.build_seed(workspace, variant="clean")
+    _sentinel(bystander.project_root)
+    inside = root.project_root / "bystander"
+
+    def act(backend):
+        outcome = publisher.publish(backend, root, bystander, FILES, NEXT, variant="clean")
+        os.rename(bystander.project_root, inside)
+        bystander.project_root.mkdir()
+        return outcome
+
+    workload = Workload("replaced", workspace, root, (bystander,), act)
+
+    with pytest.raises(WorkspaceRefused, match="bystander"):
+        record(workload, backend=select_backend(), patcher=pytest.MonkeyPatch())
+
+    assert (inside / "sentinel").read_bytes() == SENTINEL
+
+
 # --- a workspace that is no longer the one this process allocated ---------------------------
 
 
@@ -337,7 +379,6 @@ def test_a_fresh_roots_callable_may_return_absent_or_empty_directories(ext4_volu
     names, which are created when absent, used when empty, and removed afterwards."""
     from atoms.persistence_cut.rebuild import reconstruct
     from atoms.persistence_cut.state import durable_state
-    from atoms.persistence_cut.sweep import fresh_roots
 
     recording = recorded(ext4_volume)
     absent = ext4_volume / "fresh-project"
@@ -353,6 +394,82 @@ def test_a_fresh_roots_callable_may_return_absent_or_empty_directories(ext4_volu
     assert given == CutRoot(absent, empty)
     assert rebuilt == recording.seed_digest
     assert not absent.exists() and not empty.exists()
+
+
+@pytest.mark.parametrize("replaced", ["parent", "project_root", "metadata_root"])
+@pytest.mark.parametrize("raising", [False, True], ids=["observed", "raised"])
+def test_a_fresh_root_replaced_by_the_reader_is_refused_and_nothing_is_removed(
+    ext4_volume, replaced, raising
+):
+    """The reader moves the directories it was given, or the one above them, aside and
+    leaves other data at the same paths. A release that went by path would remove that."""
+    recording = recorded(ext4_volume)
+    fresh = ext4_volume / "fresh"
+    fresh.mkdir()
+    given = CutRoot(fresh / "project", fresh / "metadata")
+    unrelated = ext4_volume / "unrelated"
+    sentinels = [_sentinel(unrelated / "project"), _sentinel(unrelated / "metadata")]
+    aside = ext4_volume / "moved-aside"
+
+    def replacing(root: CutRoot) -> None:
+        if not aside.exists():
+            if replaced == "parent":
+                os.rename(fresh, aside)
+                os.symlink(unrelated, fresh)
+            else:
+                directory: Path = getattr(root, replaced)
+                os.rename(directory, aside)
+                os.rename(unrelated / directory.name, directory)
+        if raising:
+            raise RuntimeError("the consumer's own fault")
+
+    with pytest.raises(WorkspaceRefused, match="not the directory the harness"):
+        swept(recording, observe=replacing, roots=lambda: given)
+
+    for sentinel in sentinels:
+        # Where the reader left it: still beside the other, or at the fresh path it took.
+        kept = sentinel if sentinel.exists() else fresh / sentinel.parent.name / sentinel.name
+        assert kept.read_bytes() == SENTINEL
+    assert any(aside.iterdir()), "the directories the harness made were removed after the refusal"
+
+
+def test_fresh_roots_that_deny_their_own_removal_are_removed(ext4_volume):
+    """Opened up from inside, and nothing a link in them names is touched."""
+    given = CutRoot(ext4_volume / "fresh-project", ext4_volume / "fresh-metadata")
+    outside = ext4_volume / "outside"
+    sentinel = _sentinel(outside)
+    os.chmod(outside, 0o555)
+    descriptors = len(os.listdir("/proc/self/fd"))
+    roots = fresh_roots(lambda: given)
+
+    root = roots.prepare()
+    sealed = root.project_root / "sealed" / "deeper"
+    sealed.mkdir(parents=True)
+    os.symlink(outside, sealed / "latest")
+    os.chmod(sealed, 0)
+    os.chmod(sealed.parent, 0o500)
+    os.chmod(root.project_root, 0)
+    roots.release(root)
+
+    assert not given.project_root.exists() and not given.metadata_root.exists()
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o555
+    assert sentinel.read_bytes() == SENTINEL
+    assert len(os.listdir("/proc/self/fd")) == descriptors
+
+
+def test_a_missing_bystander_is_refused_before_the_act(ext4_volume):
+    workspace = allocate_workspace(ext4_volume)
+    root, _bystander = publisher.build_seed(workspace, variant="clean")
+    nowhere = CutRoot(workspace.path / "nowhere", workspace.path / "nowhere-metadata")
+    ran: list[object] = []
+    workload = Workload("missing", workspace, root, (nowhere,), ran.append)
+    descriptors = len(os.listdir("/proc/self/fd"))
+
+    with pytest.raises(WorkspaceRefused, match="bystander directory .* does not exist"):
+        record(workload, backend=select_backend(), patcher=pytest.MonkeyPatch())
+
+    assert ran == []
+    assert len(os.listdir("/proc/self/fd")) == descriptors
 
 
 # --- discard --------------------------------------------------------------------------------

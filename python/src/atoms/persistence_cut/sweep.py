@@ -4,8 +4,6 @@ that recovers every state once and judges every position against what it was owe
 from __future__ import annotations
 
 import dataclasses
-import os
-import stat
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -19,7 +17,7 @@ from atoms.persistence_cut.cells import Cell, SweepAccounting, survivor_product
 from atoms.persistence_cut.judge import Act, CellResult, RecoverySpy, run_cell, world_digest
 from atoms.persistence_cut.pin import HaltFacts, Unobserved, halt_facts, pin_mismatches, staging_creation_mode
 from atoms.persistence_cut.projection import inspect
-from atoms.persistence_cut.rebuild import create_roots, discard_roots, reconstruct
+from atoms.persistence_cut.rebuild import reconstruct
 from atoms.persistence_cut.stages import (
     PREPARED,
     SEED,
@@ -38,7 +36,13 @@ from atoms.persistence_cut.workload import (
     RecordingRefused,
     recorded_effects,
 )
-from atoms.persistence_cut.workspace import Workspace, WorkspaceRefused, recreate_directories
+from atoms.persistence_cut.workspace import (
+    FreshDirectory,
+    Workspace,
+    recreate_directories,
+    remove_fresh_directories,
+    take_fresh_directories,
+)
 
 ZERO_VIOLATION = "zero-violation"
 INCONCLUSIVE = "inconclusive"
@@ -132,28 +136,18 @@ class _InPlace:
 @dataclass(frozen=True)
 class _Fresh:
     """Roots a callable names for each cell: written only where absent or empty, and
-    removed once the cell is judged."""
+    removed once the cell is judged, provided they are still the directories written."""
 
     give: Callable[[], CutRoot]
+    taken: dict[CutRoot, tuple[FreshDirectory, ...]] = field(default_factory=dict)
 
     def prepare(self) -> CutRoot:
         root = self.give()
-        absent: list[Path] = []
-        for directory in (root.project_root, root.metadata_root):
-            try:
-                info = os.lstat(directory)
-            except FileNotFoundError:
-                absent.append(directory)
-                continue
-            if not stat.S_ISDIR(info.st_mode) or os.listdir(directory):
-                raise WorkspaceRefused(
-                    f"the fresh-roots directory {directory} is neither absent nor empty"
-                )
-        create_roots(*absent)
+        self.taken[root] = take_fresh_directories((root.project_root, root.metadata_root))
         return root
 
     def release(self, root: CutRoot) -> None:
-        discard_roots(root.project_root, root.metadata_root)
+        remove_fresh_directories(self.taken.pop(root))
 
 
 def in_place_roots(recording: Recording) -> CellRoots:
@@ -163,7 +157,8 @@ def in_place_roots(recording: Recording) -> CellRoots:
 
 def fresh_roots(give: Callable[[], CutRoot]) -> CellRoots:
     """The roots of a sweep that rebuilds each cell where `give` says. Each directory it
-    names must be absent or empty; `prepare` raises `WorkspaceRefused` otherwise."""
+    names must be absent or empty; `prepare` raises `WorkspaceRefused` otherwise. `release`
+    raises it, and removes nothing, when either is no longer the directory rebuilt in."""
     return _Fresh(give)
 
 

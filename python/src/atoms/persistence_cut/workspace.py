@@ -67,12 +67,12 @@ class _HeldRoot:
     """One root recorded in a workspace. `directories` maps each of its two directories to
     what the harness holds for it: a `_Held`, or `None` once the harness itself removed
     the directory and has not yet made it again. `modes` are the permission bits each
-    directory is re-created at, and `bystanders` the directories that must stay disjoint
-    from both."""
+    directory is re-created at. `bystanders` maps each directory that must stay disjoint
+    from both, as it was declared, to what the harness holds for it."""
 
     directories: dict[Path, _Held | None]
     modes: dict[Path, int]
-    bystanders: tuple[Path, ...]
+    bystanders: dict[Path, _Held]
 
 
 def _release(roots: list[_HeldRoot]) -> None:
@@ -83,6 +83,9 @@ def _release(roots: list[_HeldRoot]) -> None:
             if held is not None:
                 root.directories[directory] = None
                 backend.close_fd(held.descriptor)
+        while root.bystanders:
+            _directory, held = root.bystanders.popitem()
+            backend.close_fd(held.descriptor)
 
 
 class Workspace:
@@ -125,12 +128,14 @@ class Workspace:
         `WorkspaceRefused` when this is not the directory this process allocated, when a
         recorded root directory is not the directory the harness holds for it or is
         reached through a symbolic link, when one is missing that the harness did not
-        remove itself, or when a bystander has come to overlap a root.
+        remove itself, or when a bystander is not the directory declared or has come to
+        overlap a root.
         """
         check_held_roots(self, self._roots)
         for root in self._roots:
             for directory in root.directories:
                 _remove(root, directory)
+        _release(self._roots)
         self._roots.clear()
         rebuild.remove_file(self._path / MARKER_NAME)
         remaining = tuple(sorted(self._path.iterdir()))
@@ -307,11 +312,17 @@ def open_directories(
     them closes them, neither inode can be given to another directory.
 
     `bystanders` are the directories of the roots the recorded act may enter, which must
-    stay disjoint from both. A directory that no longer has the identity the caller saw
-    raises `WorkspaceRefused` and nothing is left open.
+    stay disjoint from both; each must exist and is held the same way. A bystander that is
+    not there, or a directory that no longer has the identity the caller saw, raises
+    `WorkspaceRefused` and nothing is left open.
     """
-    root = _HeldRoot({}, {}, tuple(bystanders))
+    root = _HeldRoot({}, {}, {})
     try:
+        for theirs in dict.fromkeys(bystanders):
+            try:
+                root.bystanders[theirs] = _hold(Path(os.path.realpath(theirs)))
+            except FileNotFoundError as missing:
+                raise WorkspaceRefused(f"bystander directory {theirs} does not exist") from missing
         for directory, identity in identities.items():
             held = _hold(directory)
             root.directories[directory] = held
@@ -334,11 +345,13 @@ def hold_directories(workspace: Workspace, root: _HeldRoot) -> None:
     """Make an opened root one recorded in `workspace`: the workspace's own record of what
     it may later rebuild, each directory at the mode it now has.
 
-    Both paths must still name the directories that were opened: anything else raises
+    Both paths, and each bystander's, must still name the directories that were opened,
+    and the bystanders must still be disjoint from both: anything else raises
     `WorkspaceRefused` and nothing is held. A root already held is held anew.
     """
     for directory, held in root.directories.items():
         _check_directory(workspace, directory, held)
+    _check_bystanders(root)
     for directory, held in root.directories.items():
         assert held is not None  # opened, and the harness has removed nothing yet
         root.modes[directory] = stat.S_IMODE(os.fstat(held.descriptor).st_mode)
@@ -380,30 +393,47 @@ def _check_directory(workspace: Workspace, directory: Path, held: _Held | None) 
         )
 
 
+def _check_bystanders(root: _HeldRoot) -> None:
+    """Every bystander directory of `root` is where it was declared, is the directory held
+    since before the recording, and overlaps neither of the root's own.
+
+    The identity is what makes the rest hold: a bystander moved into the root leaves its
+    old path free for another directory, which overlaps nothing.
+    """
+    for theirs, held in root.bystanders.items():
+        resolved = os.path.realpath(theirs)
+        try:
+            info = os.lstat(resolved)
+        except FileNotFoundError as missing:
+            raise WorkspaceRefused(
+                f"bystander directory {theirs} is no longer where it was declared"
+            ) from missing
+        for ours in root.directories:
+            fault = overlap(os.path.realpath(ours), resolved)
+            if fault is not None:
+                raise WorkspaceRefused(f"bystander directory {theirs} {fault} {ours}")
+        if DirectoryIdentity(info.st_dev, info.st_ino) != held.identity:
+            raise WorkspaceRefused(
+                f"bystander directory {theirs} is not the directory that was there when the "
+                "recording began"
+            )
+
+
 def check_held_roots(workspace: Workspace, roots: Sequence[_HeldRoot]) -> None:
     """Every check a destructive step owes, before it touches anything.
 
     The workspace is still the directory this process allocated. Each directory of each
     root in `roots` resolves strictly inside it with no symbolic link on the way, and is
     the ordinary directory the harness holds for it, or is absent because the harness
-    removed it. Every bystander directory is still where it was declared and overlaps
-    neither. Raises `WorkspaceRefused` on the first that fails; nothing is changed.
+    removed it. Every bystander directory is still where it was declared, is the one that
+    was there when the recording began, and overlaps neither. Raises `WorkspaceRefused` on the first that fails; nothing is changed.
     """
     verify_workspace(workspace)
     for root in roots:
         for directory, held in root.directories.items():
             _check_directory(workspace, directory, held)
     for root in roots:
-        for theirs in root.bystanders:
-            resolved = os.path.realpath(theirs)
-            if not os.path.lexists(resolved):
-                raise WorkspaceRefused(
-                    f"bystander directory {theirs} is no longer where it was declared"
-                )
-            for ours in root.directories:
-                fault = overlap(os.path.realpath(ours), resolved)
-                if fault is not None:
-                    raise WorkspaceRefused(f"bystander directory {theirs} {fault} {ours}")
+        _check_bystanders(root)
 
 
 def _remove(root: _HeldRoot, directory: Path) -> None:
@@ -454,3 +484,92 @@ def recreate_directories(workspace: Workspace, project_root: Path, metadata_root
         _remove(root, directory)
     for directory in root.directories:
         _create(root, directory)
+
+
+@dataclass(frozen=True)
+class FreshDirectory:
+    """A directory outside any workspace, empty when the harness took it, that one cell is
+    rebuilt in: its path as the caller spelled it, and the harness's holds on it and on the
+    directory above it."""
+
+    path: Path
+    parent: _Held
+    held: _Held
+
+
+def take_fresh_directories(directories: Sequence[Path]) -> tuple[FreshDirectory, ...]:
+    """Take each of `directories`, which must be absent or an empty directory, making the
+    absent ones, and hold them until `remove_fresh_directories`.
+
+    All are looked at before any is made. Raises `WorkspaceRefused` when one is neither
+    absent nor empty.
+    """
+    absent = set()
+    for directory in directories:
+        try:
+            info = os.lstat(directory)
+        except FileNotFoundError:
+            absent.add(directory)
+            continue
+        if not stat.S_ISDIR(info.st_mode) or os.listdir(directory):
+            raise WorkspaceRefused(
+                f"the fresh-roots directory {directory} is neither absent nor empty"
+            )
+    taken: list[FreshDirectory] = []
+    try:
+        for directory in directories:
+            above = Path(os.path.realpath(directory.parent))
+            parent = _hold(above)
+            try:
+                if directory in absent:
+                    rebuild.create_roots(above / directory.name)
+                held = _hold(above / directory.name)
+            except BaseException:
+                select_backend().close_fd(parent.descriptor)
+                raise
+            taken.append(FreshDirectory(directory, parent, held))
+    except BaseException:
+        _let_go(taken)
+        raise
+    return tuple(taken)
+
+
+def _names(held: _Held, path: Path | str, *, dir_fd: int | None = None) -> bool:
+    """Whether `path`, no link followed at its last component, names the directory held."""
+    try:
+        info = os.lstat(path, dir_fd=dir_fd)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return DirectoryIdentity(info.st_dev, info.st_ino) == held.identity
+
+
+def remove_fresh_directories(taken: Sequence[FreshDirectory]) -> None:
+    """Remove the directories `take_fresh_directories` took, with everything in them.
+
+    Whatever ran in between may have moved one, or the directory above it, and left other
+    data at the path. So each is checked first, all before any is removed: its path, and
+    its name in the directory held above it, must both still name the directory held.
+    Anything else raises `WorkspaceRefused` and nothing is removed. Each is then removed by
+    its name in the held directory above it, never by its path. Nothing is held afterwards.
+    """
+    try:
+        for fresh in taken:
+            if not (
+                _names(fresh.held, fresh.path)
+                and _names(fresh.held, fresh.path.name, dir_fd=fresh.parent.descriptor)
+            ):
+                raise WorkspaceRefused(
+                    f"{fresh.path} is not the directory the harness rebuilt a state in; "
+                    "nothing was removed"
+                )
+        for fresh in taken:
+            rebuild.remove_tree(Path(fresh.path.name), dir_fd=fresh.parent.descriptor)
+    finally:
+        _let_go(taken)
+
+
+def _let_go(taken: Sequence[FreshDirectory]) -> None:
+    backend = select_backend()
+    for fresh in taken:
+        backend.close_fd(fresh.held.descriptor)
+        backend.close_fd(fresh.parent.descriptor)
