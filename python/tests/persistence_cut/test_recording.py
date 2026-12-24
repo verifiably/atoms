@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import atoms.persistence_cut.workload as workload_module
 from atoms.fs.lock import acquire_project_lock
 from atoms.fs.platform import select_backend
 from atoms.persistence_cut import (
@@ -553,6 +554,23 @@ def test_an_act_that_fails_before_any_transaction_is_refused_with_its_error(ext4
     assert refused.value.__cause__ is failure
 
 
+def test_a_refusal_names_every_reason_found(ext4_volume):
+    workspace, root, bystander = _seeded(ext4_volume, "clean")
+
+    def act(backend):
+        # Two faults in one act: a bystander written, and no transaction on the root.
+        fd = backend.open_root(str(bystander.project_root))
+        try:
+            backend.close_fd(backend.create_exclusive(fd, "written-by-the-act", 0o600))
+        finally:
+            backend.close_fd(fd)
+
+    with pytest.raises(
+        RecordingRefused, match=r"bystander.*create_exclusive.*; the act committed no transaction"
+    ):
+        _record(_stand_in(workspace, root, bystander, variant="clean", act=act))
+
+
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_a_publisher_that_writes_the_pointer_in_an_earlier_transaction_is_refused(ext4_volume, variant):
     workspace, root, bystander = _seeded(ext4_volume, variant)
@@ -717,6 +735,58 @@ def test_record_undoes_every_patch_on_the_patcher_it_was_given(ext4_volume):
 
     assert during == [(False, "patched for the recording")]
     assert Store.transaction is transaction
+    assert _SHARED == "the caller's own value"
+
+
+def test_a_failure_after_the_placement_check_still_undoes_the_patcher(ext4_volume, monkeypatch):
+    workspace, root, bystander = _seeded(ext4_volume, "clean")
+    failure = OSError("the seed cannot be read")
+
+    def failing(*_args, **_kwargs):
+        raise failure
+
+    # The seed snapshot: the first step after the placement check, before the act.
+    monkeypatch.setattr(workload_module, "snapshot_seed", failing)
+    patcher = pytest.MonkeyPatch()
+    patcher.setattr(sys.modules[__name__], "_SHARED", "patched for the recording")
+    ran: list[str] = []
+    workload = _stand_in(workspace, root, bystander, variant="clean", act=lambda backend: ran.append("ran"))
+
+    try:
+        with pytest.raises(OSError) as raised:
+            record(workload, backend=select_backend(), patcher=patcher)
+
+        assert raised.value is failure
+        assert ran == []
+        assert _SHARED == "the caller's own value", "record left the patcher it was given in place"
+    finally:
+        patcher.undo()
+
+
+@pytest.mark.parametrize("refused", ["arguments", "placement"])
+def test_a_refusal_of_the_arguments_or_the_placement_leaves_the_patcher_alone(ext4_volume, refused):
+    workspace, root, bystander = _seeded(ext4_volume, "clean")
+    patcher = pytest.MonkeyPatch()
+    patcher.setattr(sys.modules[__name__], "_SHARED", "patched by the caller")
+    ran: list[str] = []
+
+    def act(backend):
+        ran.append("ran")
+
+    try:
+        if refused == "arguments":
+            workload = _stand_in(workspace, root, bystander, variant="clean", act=act)
+            with pytest.raises(NotImplementedError, match="fail_effect"):
+                record(workload, backend=select_backend(), patcher=patcher, fail_effect=0)
+        else:
+            outside = Workload("outside", allocate_workspace(ext4_volume), root, (bystander,), act)
+            with pytest.raises(RecordingRefused, match="outside the workspace"):
+                record(outside, backend=select_backend(), patcher=patcher)
+
+        assert ran == []
+        assert _SHARED == "patched by the caller", "record undid a patcher it had installed nothing on"
+    finally:
+        patcher.undo()
     assert _SHARED == "the caller's own value"
 
 
