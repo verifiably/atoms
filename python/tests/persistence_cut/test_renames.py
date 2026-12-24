@@ -196,3 +196,26 @@ def test_two_disjoint_rename_axes_keep_unrelated_move_independent():
     }
     with pytest.raises(ValueError, match="rename"):
         list(choices((a, b, c), range(4), pairs))
+
+
+@pytest.mark.parametrize("fault", ["none", "wrong-token", "insert", "live-inode"])
+def test_unpublished_staging_cleanup_requires_its_own_inode(ext4_volume, fault):
+    rec = _recorded(ext4_volume, "known-halts", files={})
+    index, pair = _pointer_pair(rec)
+    live, stage = pair.units
+    events = rec.stream.events
+    build = next(i for i, e in enumerate(events) if isinstance(e, Mutation)
+                 and any(u.key == stage.key and u.change == "insert" for u in e.units))
+    if fault == "live-inode":
+        events[build:] = [Mutation((Unit(stage.key, "insert", stage.object_token),))]
+    else:
+        cleanup = Unit(stage.key, "insert" if fault == "insert" else "remove",
+                       stage.object_token if fault == "wrong-token" else live.object_token)
+        events[index:] = [Commit("rolling_back", 1), Commit("pointer-undo_started", 2), Mutation((cleanup,))]
+    rec = replace(rec, stages=derive_stages(rec.stream, rec.txid), decision_position=None)
+    if fault == "none":
+        _, accounting = cuts.enumerate_cells(rec, policy=PAIRED)
+        assert accounting.rename_cuts == ()
+    else:
+        with pytest.raises(ValueError, match="rename"):
+            cuts.enumerate_cells(rec, policy=PAIRED)

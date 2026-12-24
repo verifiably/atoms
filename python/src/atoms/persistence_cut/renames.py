@@ -135,6 +135,7 @@ def pending_renames(
         for effect in effects if isinstance(effect, (CreateFileNoClobber, ReplaceFile, DeletePath))
     }
     forward: dict[str, dict[tuple, int | None]] = {}
+    builds: dict[tuple, int] = {}
     entries = dict(stream.seed_entries)
     active: list[Rename] = []
     pending: dict[tuple, list[tuple[int, Unit]]] = {}
@@ -186,8 +187,24 @@ def pending_renames(
                             u.key: None if u.change == "remove" else u.object_token for u in units
                         }
                     active.append(pair)
-                elif not undo and any(u.key == scratch and u.change != "insert" for u in units):
-                    raise ValueError("incomplete forward rename")
+                elif scratch in keys:
+                    # A tombstone only moves in pairs. A staging file can also be
+                    # built or unlinked after undo (including an abandoned build).
+                    if isinstance(effect, DeletePath) or len(event.units) != 1 or effect.effect_id in forward:
+                        raise ValueError("incomplete rename at scratch")
+                    unit, = event.units
+                    token = unit.object_token
+                    if undo:
+                        if (unit.change != "remove" or token is None or token != builds.get(scratch)
+                                or token != entries.get(scratch[1:])):
+                            raise ValueError("rename cleanup does not remove the staged inode")
+                        del builds[scratch]
+                    else:
+                        if (unit.change != "insert" or scratch[1:] in entries or scratch in builds
+                                or token is None or token in entries.values() or token not in stream.creation_modes
+                                or token not in stream.inodes or stream.inodes[token].kind != "file"):
+                            raise ValueError("rename staging requires a fresh file")
+                        builds[scratch] = token
             for unit in units:
                 pending.setdefault(unit.key, []).append((index, unit))
                 if unit.change == "remove":

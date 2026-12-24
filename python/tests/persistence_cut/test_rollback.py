@@ -570,3 +570,21 @@ def test_stand_in_rename_models(ext4_volume, rollback, policy):
     )
     if policy == BOUNDARY:
         assert not report.check_pin(UNDONE_CREATES if rollback else KNOWN_HALTS)
+
+
+@pytest.mark.parametrize("effect_id", ["del", "rep", "file-2"])
+@pytest.mark.parametrize("direction", ["started", "undo_started"])
+@pytest.mark.parametrize("side", [0, 1])
+def test_refuse_half_rename_at_apply_or_undo(ext4_volume, effect_id, direction, side):
+    rec = _rolled_back(ext4_volume, POINTER_EFFECT) if effect_id == "file-2" else _mixed(ext4_volume, 4)
+    start = stage_position(rec, f"{effect_id}-{direction}")
+    events = rec.stream.events
+    index = next(i for i, event in enumerate(events[start:], start)
+                 if isinstance(event, Mutation) and len(event.units) == 2)
+    pair = events[index]
+    assert isinstance(pair, Mutation)
+    role = "tombstone" if effect_id == "del" else "staging"
+    assert scratch_leaf(rec.txid, effect_id, role) in [u.key[2] for u in pair.units]
+    events[index:] = [Mutation((pair.units[side],))]
+    with pytest.raises(ValueError, match="rename"):
+        enumerate_cells(rec, policy=_PAIRED)
