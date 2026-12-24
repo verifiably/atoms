@@ -30,7 +30,8 @@ runnable example lives in the
 ## Layout
 
 - `src/atoms/` — PEP 420 namespace package (`atoms.core`, `atoms.fs`, `atoms.store`,
-  `atoms.chain`, `atoms.coordinator`).
+  `atoms.chain`, `atoms.coordinator`, and the crash-state test harness
+  `atoms.persistence_cut`).
 - `tests/` — pytest unit, architecture, conformance, and crash-model suites.
 - `tools/` — the QEMU `dm-log-writes` power-cut certification harness (`tools/certify/`)
   and markdown link verifier (`tools/check_doc_links.py`).

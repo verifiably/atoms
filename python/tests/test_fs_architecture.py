@@ -40,6 +40,10 @@ _MUTATING_OS = {
     "open",
 }
 _FACADE_EXEMPT = ("fs/audit.py", "fs/linux.py", "fs/syscalls/")
+# One file: rebuilding a modelled crash world is by definition outside the facade.
+_REBUILD_MODULE = "persistence_cut/rebuild.py"
+# One file: it reads a recovered world back with an allowlist its caller supplies.
+_PROJECTION_MODULE = "persistence_cut/projection.py"
 _OS_OPEN_ALLOWED = ("fs/resolve.py",)
 
 
@@ -60,7 +64,7 @@ def test_no_direct_os_mutation_or_close_outside_the_facade():
     offenders = []
     for path in sorted(SOURCE_ROOT.rglob("*.py")):
         rel = str(path.relative_to(SOURCE_ROOT))
-        if rel.startswith(_FACADE_EXEMPT):
+        if rel.startswith(_FACADE_EXEMPT) or rel == _REBUILD_MODULE:
             continue
         for node in _os_attribute_references(path):
             if node.attr == "open" and rel in _OS_OPEN_ALLOWED:
@@ -78,10 +82,10 @@ def test_the_raw_backend_is_constructed_only_by_the_platform_factory():
         assert "LinuxBackend(" not in path.read_text(encoding="utf-8"), rel
 
 
-def test_the_facade_is_constructed_only_at_the_composition_root():
+def test_the_facade_is_constructed_only_at_the_composition_root_and_the_projection():
     for path in sorted(SOURCE_ROOT.rglob("*.py")):
         rel = str(path.relative_to(SOURCE_ROOT))
-        if rel in {"coordinator/root.py", "fs/audit.py"}:
+        if rel in {"coordinator/root.py", "fs/audit.py", _PROJECTION_MODULE}:
             continue
         assert "AuditedBackend(" not in path.read_text(encoding="utf-8"), rel
 
@@ -421,10 +425,11 @@ def test_bind_caller_scanner_does_not_exempt_entire_boundary_modules(
     assert _production_bind_callers(tmp_path) == {caller}
 
 
-def test_the_only_production_bind_caller_is_the_coordinator_root():
+def test_the_only_bind_callers_are_the_coordinator_root_and_the_projection():
     source_root = Path(__file__).parents[1] / "src"
     assert _production_bind_callers(source_root) == {
-        source_root / "atoms" / "coordinator" / "root.py"
+        source_root / "atoms" / "coordinator" / "root.py",
+        source_root / "atoms" / _PROJECTION_MODULE,
     }
 
 

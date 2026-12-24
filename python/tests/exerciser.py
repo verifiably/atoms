@@ -242,7 +242,7 @@ def setup_clean(entry: Scenario, ingredients, monkeypatch) -> None:
     """Enable commands, seed the world, and register the root -- the unrecorded bootstrap.
 
     Split out of `run_clean` so a caller that wants to record durability units (the
-    persistence-cut model, `tests/persistence_model.py`) can seed and register with the
+    persistence-cut recorder, `tests/persistence_cut/synthetic.py`) can seed and register with the
     plain backend, then swap in a recording backend for the transaction alone: the specification makes bootstrap publication seed-owned, so it must never appear as recorded
     entry-unit enumeration.
     """
@@ -307,8 +307,8 @@ def serialize_projection(projection: tuple | None) -> dict | None:
     """The canonical durable projection in a JSON round-trippable shape.
 
     The projection tuple is `(state, committed, rollback_result, halt_diagnostic,
-    journals, active)` -- `tests/persistence_model.py`'s `_inspect` and
-    `_model_projection` both build it, and so does `_durable_projection` below. A tuple
+    journals, active)` -- `atoms.persistence_cut`'s `projection.inspect` and
+    `judge.model_projection` both build it, and so does `_durable_projection` below. A tuple
     of enums, `HaltDiagnostic` dataclasses and `EffectJournalState`s does not survive a
     pipe, and the specification placement axis compares an in-process cell against the same
     cell recovered in a **fresh process**, so this is the one shape that crosses.

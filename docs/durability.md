@@ -168,6 +168,13 @@ When a certification run detects any invariant violation (`violations > 0`), the
 `zero_violations = false` so `test_certification_record.py` and the allowlist verifier reject the
 artifact immediately.
 
+Sweeps of a consumer's own write act with `atoms.persistence_cut` are model evidence, and kills of
+its child process are process evidence. Neither cuts power, so neither adds a certified tuple. A
+consumer inherits this matrix's physical evidence only by effect kind: its recorded effect kinds
+must be among those the nine scenarios exercise (`CERTIFIED_EFFECT_KINDS`). A sweep whose verdict is
+`inconclusive` certifies nothing, even when its unobserved positions match a pin. The
+[development guide](development.md#consumer-path-persistence-cuts) describes the tool.
+
 ## Platform scope
 
 - **Certified production tuple:** Linux (`backend_id = "linux"`, `backend_revision = "linux-4"`)

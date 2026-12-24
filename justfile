@@ -28,21 +28,25 @@ tt := "python3 tools/tt"
 # which sets PYTEST_XDIST_AUTO_NUM_WORKERS for `-n auto`. A CI runner has no host-budget, so the
 # workflow sets the count explicitly, and `ci-python` refuses to run without one.
 # Keep one testmon run per checkout and let it finish before editing files.
-# test-fast also leaves out the three fresh-process suites (the SIGKILL matrix, the
-# persistence-cut matrix, the exerciser): on 2026-09-05 (atoms-83ae5c) they were ~400 of
-# the serial suite's ~500 s and depended on nearly every source module, so with them in,
+# test-fast also leaves out three fresh-process suites (the SIGKILL matrix, the
+# synthetic persistence-cut matrix, the exerciser): on 2026-09-05 (atoms-83ae5c) they were
+# ~400 of the serial suite's ~500 s and depended on nearly every source module, so with them in,
 # any source edit reselected them and the loop ran 291-506s; without them the whole
 # in-process suite was 106s and a single module's tests took seconds. testmon's
 # tracing also sees only the parent process, so a change to code the children alone
 # run (execute_child.py, coordinator_child.py under tests/fixtures/coordinator/)
 # selects nothing. Both omissions are deterministic and named here.
+# It leaves out the five sweep suites of a consumer recording too
+# (tests/persistence_cut/test_sweep*.py, test_pin.py and test_rollback.py), which recover
+# whole recordings through the engine, and its kill suite (test_kill.py), which starts a
+# child for every kill point: like the matrices they depend on nearly every source module.
 # `just test` runs everything, and on the
 # certified host it is the certification-tuple suite run (AGENTS.md, Gates).
 xdist := "-n auto --dist worksteal"
 # tt reads per-test durations from the JUnit report in its per-run directory.
 junit := " --junitxml=\"${TT_JUNIT_DIR:?run through tt}/pytest.xml\""
 # -v cancels pytest addopts -q so tt can record the testmon selection header.
-fast_cmd := "cd python && uv run --frozen pytest -v --testmon --ignore=tests/coordinator/test_coordinator_kill_matrix.py --ignore=tests/test_persistence_cut_matrix.py --ignore=tests/test_exerciser.py " + xdist + junit
+fast_cmd := "cd python && uv run --frozen pytest -v --testmon --ignore=tests/coordinator/test_coordinator_kill_matrix.py --ignore=tests/persistence_cut/test_synthetic_matrix.py --ignore=tests/persistence_cut/test_sweep.py --ignore=tests/persistence_cut/test_sweep_falsifications.py --ignore=tests/persistence_cut/test_sweep_confinement.py --ignore=tests/persistence_cut/test_pin.py --ignore=tests/persistence_cut/test_rollback.py --ignore=tests/persistence_cut/test_kill.py --ignore=tests/test_exerciser.py " + xdist + junit
 test_cmd := "cd python && uv run --frozen pytest " + xdist + junit
 one_cmd := "cd python && uv run --frozen pytest" + junit
 # Hygiene and the code checks (ruff, pyright) both always run. They are kept apart so

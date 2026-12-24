@@ -14,7 +14,7 @@ from tests.architecture_support import (
 
 SOURCE_ROOT = Path(__file__).parents[2] / "src" / "atoms"
 TESTS = Path(__file__).parent
-_STORE_IMPORT_EXEMPT = {"coordinator", "store"}
+_STORE_IMPORT_EXEMPT = {"coordinator", "persistence_cut", "store"}
 
 
 def _store_importers(source_root: Path) -> list[str]:
@@ -33,7 +33,7 @@ def _store_importers(source_root: Path) -> list[str]:
     return offenders
 
 
-def test_only_the_coordinator_and_the_store_itself_import_the_store():
+def test_only_the_store_and_the_layers_above_it_import_the_store():
     assert _store_importers(SOURCE_ROOT) == []
 
 
@@ -44,6 +44,7 @@ def test_the_store_import_scanner_finds_a_planted_offender(tmp_path):
         ("core/leak.py", "import atoms.store.connection\n"),
         ("store/records.py", "from atoms.store.schema import variant_of\n"),
         ("coordinator/root.py", "from atoms.store.connection import open_store\n"),
+        ("persistence_cut/judge.py", "from atoms.store.blobs import BLOBS_DIRECTORY\n"),
     ):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)

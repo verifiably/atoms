@@ -16,6 +16,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -414,19 +415,19 @@ def _resolve_configuration(mountpoint: Path) -> VolumeConfiguration:
 def _recover_cell(volume: Path) -> dict[str, object]:
     from atoms.core.recovery import HaltPlan, TransactionState
     from atoms.fs.lock import acquire_project_lock
-    from tests.fs_support import build_test_allowlist
-    from tests.persistence_model import (
-        _enter_lease,
-        _external_differences,
-        _inspect,
-        _model_projection,
-        _occupied_slots,
-        _Refused,
-        _scratch_survivors,
+    from atoms.persistence_cut.judge import (
+        Refused,
+        external_differences,
         inaccessible_paths,
+        model_projection,
+        occupied_slots,
+        scratch_survivors,
         world_digest,
         world_tree,
     )
+    from atoms.persistence_cut.projection import inspect
+    from tests.fs_support import build_test_allowlist
+    from tests.persistence_cut.synthetic import enter_lease
 
     project = volume / "project"
     metadata = volume / "metadata"
@@ -439,14 +440,14 @@ def _recover_cell(volume: Path) -> dict[str, object]:
     failures: list[str] = []
     captured: list[tuple] = []
     with pytest.MonkeyPatch.context() as monkeypatch:
+        enter = partial(
+            enter_lease, storage=storage, monkeypatch=monkeypatch, allowlist=allowlist
+        )
         refusal: str | None = None
         halted = False
         try:
-            kind, _ = _enter_lease(
-                project, metadata, storage, monkeypatch, captured, allowlist
-            )
-            halted = kind == "halted"
-        except _Refused as refused:
+            halted = enter(project, metadata, captured) == "halted"
+        except Refused as refused:
             refusal = str(refused)
             if not inaccessible:
                 failures.append(f"unexplained refusal with every mode accessible: {refusal}")
@@ -456,8 +457,8 @@ def _recover_cell(volume: Path) -> dict[str, object]:
         if refusal is not None:
             second_refusal: str | None = None
             try:
-                _enter_lease(project, metadata, storage, monkeypatch, [], allowlist)
-            except _Refused as again:
+                enter(project, metadata, [])
+            except Refused as again:
                 second_refusal = str(again)
             if second_refusal != refusal or world_digest(project, metadata) != digest:
                 failures.append(
@@ -467,7 +468,7 @@ def _recover_cell(volume: Path) -> dict[str, object]:
 
         if len(captured) > 1:
             failures.append(f"recovery classified {len(captured)} times in one entry")
-        facts = _inspect(project, metadata, storage, allowlist)
+        facts = inspect(project, metadata, storage, allowlist)
         projection = facts["projection"]
         record = facts["record"]
         if halted and not captured and (
@@ -488,11 +489,11 @@ def _recover_cell(volume: Path) -> dict[str, object]:
         if projection is None:
             if captured:
                 failures.append("recovery classified a world holding no durable record")
-            if differences := _external_differences(before, world):
+            if differences := external_differences(before, world):
                 failures.append(f"external state not preserved: {differences}")
         elif captured:
             plan = captured[0][1]
-            if projection != _model_projection(*captured[0]):
+            if projection != model_projection(*captured[0]):
                 failures.append("durable projection disagrees with recovery fixed point")
             if type(plan) is HaltPlan:
                 assert record is not None
@@ -520,9 +521,9 @@ def _recover_cell(volume: Path) -> dict[str, object]:
                     "durable chain entry"
                 )
         if not facts["active"] and not halted:
-            if scratch := _scratch_survivors(world):
+            if scratch := scratch_survivors(world):
                 failures.append(f"scratch survived a terminal state: {scratch}")
-            if occupied := _occupied_slots(world):
+            if occupied := occupied_slots(world):
                 failures.append(f"workspace slots are not empty: {occupied}")
             if chain["present"] and chain["survivors"]:
                 failures.append("a chain staging survivor outlived a terminal state")
@@ -531,11 +532,11 @@ def _recover_cell(volume: Path) -> dict[str, object]:
 
         second_violation: str | None = None
         try:
-            _enter_lease(project, metadata, storage, monkeypatch, [], allowlist)
-        except _Refused as refused:
+            enter(project, metadata, [])
+        except Refused as refused:
             second_violation = f"the second pass refused where the first resolved: {refused}"
         if second_violation is None:
-            again = _inspect(project, metadata, storage, allowlist)
+            again = inspect(project, metadata, storage, allowlist)
             if again["projection"] != projection:
                 second_violation = (
                     f"the second pass moved the projection: {projection!r} -> "

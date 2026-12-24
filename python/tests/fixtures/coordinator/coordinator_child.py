@@ -101,7 +101,7 @@ def main(project_root: str, metadata_root: str) -> int:
     persistence-cut placement arm needs, so the pre-existing callers pay nothing for it:
 
     - `projection` -- also read the canonical durable projection, through the
-      persistence-cut model's own reader (`persistence_model.durable_projection`), so the
+      persistence-cut model's own reader (`synthetic.durable_projection`), so the
       fresh-process placement of a cut-matrix cell compares against exactly the document
       the in-process placement built. It costs a second lock acquisition, binding, store
       open and chain validation, which the kill matrix's own `_recover` has no use for;
@@ -137,7 +137,7 @@ def main(project_root: str, metadata_root: str) -> int:
         ),
     }
     if config.get("projection"):
-        from tests.persistence_model import durable_projection
+        from tests.persistence_cut.synthetic import durable_projection
 
         observed["projection"] = durable_projection(
             project_root, metadata_root, STORAGE, allowlist
