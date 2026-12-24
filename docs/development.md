@@ -154,7 +154,8 @@ changes. Assert it beside `report.verdict == "inconclusive"` and keep every othe
 A pin is a regression check and certifies nothing; never widen one to make a test pass.
 
 `halt_cause` derives the cause from what recovery observed and the act's recorded effect. The
-three known causes, all behaviour of the engine as it stands, are:
+classifier also recognizes historical staging diagnostics. A complete 0600 build that meets
+the [rollback conditions](protocol.md#rollback-decisions) now recovers.
 
 | Cause | What recovery finds |
 |---|---|

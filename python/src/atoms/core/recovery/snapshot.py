@@ -429,13 +429,23 @@ def _validate_observed_entry(entry: object, label: str) -> None:
     _fail(f"{label} entry has the wrong exact runtime type")
 
 
+def at_creation_mode(staging: FileState, post: FileState) -> bool:
+    """A candidate for a completed write interrupted before its final chmod."""
+    return (
+        staging.mode == 0o600
+        and post.mode != 0o600
+        and staging.byte_len == post.byte_len
+        and staging.content_hash == post.content_hash
+    )
+
+
 def needs_file_build_relation(
     effect: object,
     journal: JournalState,
     persistent_by_path: Mapping[str, ObservedEntry],
     staging: ObservedEntry,
 ) -> bool:
-    """Compare staged creates during preservation and short files during ordinary undo."""
+    """Retain the byte proof while undo or preservation can remove an unfinished build."""
     if type(staging) is not ObservedFile:
         return False
     if journal is JournalState.PRESERVING:
@@ -447,14 +457,18 @@ def needs_file_build_relation(
             return True
         return (
             type(persistent_by_path[effect.path]) is ObservedAbsent
-            and staging.state.byte_len < effect.post.byte_len
+            and (staging.state.byte_len < effect.post.byte_len or at_creation_mode(staging.state, effect.post))
         )
     if type(effect) is ReplaceFile:
         live = persistent_by_path[effect.path]
         return (
             type(live) is ObservedFile
             and live.state == effect.pre
-            and (journal is JournalState.STARTED or staging.state.byte_len < effect.post.byte_len)
+            and (
+                journal is JournalState.STARTED
+                or staging.state.byte_len < effect.post.byte_len
+                or at_creation_mode(staging.state, effect.post)
+            )
         )
     return False
 

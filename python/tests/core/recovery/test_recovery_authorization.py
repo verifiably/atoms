@@ -33,7 +33,7 @@ from tests.fixtures.core.recovery.recovery_support import (
     make_directory_descendant_case,
     reallocate_joint_identities,
 )
-from tests.support import G
+from tests.support import F, G
 
 
 def first_mutating_step(
@@ -427,3 +427,53 @@ def test_unexpected_authorization_fault_propagates(monkeypatch):
     index, step = first_mutating_step(plan)
     with pytest.raises(InjectedFault, match="injected"):
         authorize_recovery_step(plan, index, step.expected_before)
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_full_build_proof_survives_journal_and_is_required_again(blocked):
+    staging = ObservedFile(replace(F, mode=0o600), EntryIdentity())
+    live = ObservedFile(G, EntryIdentity()) if blocked else OBSERVED_ABSENT
+    snapshot = create_snapshot(live=live, staging=staging)
+    plan = classify_recovery(snapshot)
+    index, step = first_mutating_step(plan)
+    assert type(step) is RemoveScratch
+    prefix = reduce_recovery_plan_prefix(snapshot, plan, completed_steps=index)
+    assert prefix.journals[0].state is (JournalState.PRESERVING if blocked else JournalState.UNDO_STARTED)
+    assert prefix.scratch_observations[0].file_build_relation is FileBuildRelation.EXACT
+    fresh = reallocate_joint_identities(step.expected_before)
+    assert type(authorize_recovery_step(plan, index, fresh)) is AuthorizedStep
+    scratch, = fresh.scratch
+    for changed in (
+        replace(scratch, file_build_relation=FileBuildRelation.DIVERGED),
+        replace(scratch, entry=ObservedFile(G, EntryIdentity())),
+    ):
+        result = authorize_recovery_step(plan, index, replace(fresh, scratch=(changed,)))
+        assert type(result) is HaltPlan
+        assert result.diagnostic.reason is HaltReason.PLAN_PRECONDITION_CHANGED
+    if not blocked:
+        missing = replace(scratch, file_build_relation=None)
+        assert type(authorize_recovery_step(plan, index, replace(fresh, scratch=(missing,)))) is HaltPlan
+    else:
+        same = replace(fresh.persistent[0], entry=scratch.entry)
+        assert type(authorize_recovery_step(plan, index, replace(fresh, persistent=(same,)))) is HaltPlan
+
+
+@pytest.mark.parametrize("state,relation", [
+    (replace(F, mode=0o400), FileBuildRelation.EXACT),
+    (replace(F, mode=0o600, content_hash=G.content_hash), FileBuildRelation.EXACT),
+    (replace(F, mode=0o600, byte_len=4), FileBuildRelation.EXACT),
+    (replace(F, mode=0o600), FileBuildRelation.DIVERGED),
+    (replace(F, mode=0o600), None),
+])
+def test_recovery_refuses_an_unproven_full_build(state, relation):
+    snapshot = create_snapshot(
+        state=TransactionState.ROLLING_BACK if relation is None else TransactionState.APPLYING,
+        journal=JournalState.UNDO_STARTED if relation is None else JournalState.STARTED,
+        staging=ObservedFile(state, EntryIdentity()), relation=relation,
+    )
+    assert type(classify_recovery(snapshot)) is HaltPlan
+
+
+def test_create_does_not_remove_a_full_build_linked_to_the_blocker():
+    staging = ObservedFile(replace(F, mode=0o600), EntryIdentity())
+    assert type(classify_recovery(create_snapshot(live=staging, staging=staging))) is HaltPlan
