@@ -236,8 +236,8 @@ def record(
     anything is patched, leaves the patcher alone.
 
     Raises `WorkspaceRefused` when the workload's workspace is not the directory this
-    process allocated, or when the act left another directory where one of the root's two
-    was. Raises `RecordingRefused`, before the act runs, when the root under cut does not
+    process allocated, when a bystander directory does not exist, or when the act left
+    another directory where one of the root's two or of a bystander's was. Raises `RecordingRefused`, before the act runs, when the root under cut does not
     lie strictly inside that workspace, is reached through a symbolic link, or overlaps a
     bystander, or when one of its two directories holds the other. After the act, and
     before its result is handed back, raises `RecordingRefused` when a bystander received

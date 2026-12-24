@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 from pathlib import Path
 
 from atoms.fs.bootstrap import WORK_DIRECTORY
@@ -238,22 +239,23 @@ def create_roots(*roots: Path) -> None:
         root.mkdir()
 
 
-def _open_up(root: Path) -> None:
+def _open_up(root: Path, *, dir_fd: int | None = None) -> None:
     """Give the owner back the access a removal needs on `root` and every directory under
     it. A durable mode can deny the walk `rmtree` makes: a `set_mode` change to `0` is
     representable, and a survivor subset can leave a directory at it.
 
-    `os.walk` lists a symbolic link to a directory among the directories, and `chmod`
-    follows one, so links are passed over: what a link names is not this tree's."""
+    The walk lists a symbolic link to a directory among the directories, and `chmod`
+    follows one, so links are passed over: what a link names is not this tree's. Each
+    directory is reached from the descriptor of the one above it. A relative `root` is
+    taken in the directory `dir_fd` is open on."""
     with contextlib.suppress(OSError):
-        os.chmod(root, 0o700)
-    for parent, directories, _files in os.walk(root):
+        os.chmod(root, 0o700, dir_fd=dir_fd)
+    for _parent, directories, _files, parent_fd in os.fwalk(root, dir_fd=dir_fd):
         for name in directories:
-            path = os.path.join(parent, name)
-            if os.path.islink(path):
+            if stat.S_ISLNK(os.lstat(name, dir_fd=parent_fd).st_mode):
                 continue
             with contextlib.suppress(OSError):
-                os.chmod(path, 0o700)
+                os.chmod(name, 0o700, dir_fd=parent_fd)
 
 
 def discard_roots(*roots: Path) -> None:
@@ -275,18 +277,19 @@ def discard_roots(*roots: Path) -> None:
             shutil.rmtree(root, ignore_errors=True)
 
 
-def remove_tree(directory: Path) -> None:
+def remove_tree(directory: Path, *, dir_fd: int | None = None) -> None:
     """Remove `directory` and everything under it, or raise with part of it left.
 
     For a directory the caller has verified it may remove: nothing is checked here. A
     symbolic link is never followed, at the top or beneath it. Unlike `discard_roots` a
-    failure is an error, because the caller is about to rebuild at this path.
+    failure is an error, because the caller is about to rebuild at this path. A relative
+    `directory` is taken in the directory `dir_fd` is open on.
     """
     try:
-        shutil.rmtree(directory)
+        shutil.rmtree(directory, dir_fd=dir_fd)
     except PermissionError:
-        _open_up(directory)
-        shutil.rmtree(directory)
+        _open_up(directory, dir_fd=dir_fd)
+        shutil.rmtree(directory, dir_fd=dir_fd)
 
 
 def make_directory(directory: Path, mode: int) -> None:

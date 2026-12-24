@@ -135,8 +135,8 @@ class RecordingCutBackend:
         stream = self._stream
         key = unit.key
         if key[0] == "entry":
-            name = key[2]
-            if name in DB_FAMILY:
+            _entry, parent_token, name = key
+            if name in DB_FAMILY and parent_token == stream.roots.get("metadata"):
                 if unit.object_token is not None:
                     stream.db_tokens.add(unit.object_token)
                 return True
@@ -896,10 +896,10 @@ def snapshot_seed(project_root: str, metadata_root: str, stream: Stream) -> None
         stream.inodes[token] = ModelInode(token, kind, symlink_target)
         return token
 
-    def walk(directory: Path, parent_token: int, *, at_root: bool) -> None:
+    def walk(directory: Path, parent_token: int, *, holds_database: bool) -> None:
         for child in sorted(directory.iterdir()):
             name = child.name
-            if at_root and name in DB_FAMILY:
+            if holds_database and name in DB_FAMILY:
                 continue
             info = child.lstat()
             if stat.S_ISLNK(info.st_mode):
@@ -911,10 +911,10 @@ def snapshot_seed(project_root: str, metadata_root: str, stream: Stream) -> None
                     stream.seed_images[token] = child.read_bytes()
             stream.seed_entries[(parent_token, name)] = token
             if stat.S_ISDIR(info.st_mode):
-                walk(child, token, at_root=False)
+                walk(child, token, holds_database=False)
 
     for label, root in (("project", project_root), ("metadata", metadata_root)):
         base = Path(root)
         root_token = register(base.lstat())
         stream.roots[label] = root_token
-        walk(base, root_token, at_root=True)
+        walk(base, root_token, holds_database=label == "metadata")

@@ -15,6 +15,8 @@ from typing import NewType
 
 from atoms.chain.model import ChainOutcome
 
+# The store's database and SQLite's own files beside it. They are the store's only directly
+# under the metadata root: a file of one of these names anywhere else is an ordinary one.
 DB_FAMILY = ("atoms.db", "atoms.db-wal", "atoms.db-shm", "atoms.db-journal")
 
 UnitKey = NewType("UnitKey", tuple)

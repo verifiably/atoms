@@ -79,15 +79,16 @@ def world_digest(project_root: str | Path, metadata_root: str | Path) -> str:
     kind, mode, content hash, symlink target, and hard-link-group structure.
 
     `.#~chain` is **included** -- unlike `snapshot_seed`'s bootstrap scope, chain
-    reconciliation is under test here. The DB family is **excluded**: the store's
-    durable state is compared by backup identity, never by file bytes,
-    and no `-wal`/`-shm`/`-journal` file is ever replayed.
+    reconciliation is under test here. The DB family directly under the metadata root is
+    **excluded**: the store's durable state is compared by backup identity, never by file
+    bytes, and no `-wal`/`-shm`/`-journal` file is ever replayed. A file of one of those
+    names anywhere else is an ordinary file and is digested.
     """
     entries: list[tuple[str, str, int | None, str | None, str | None, tuple[int, int] | None]] = []
     groups: dict[tuple[int, int], list[str]] = {}
     for label, root in (("project", Path(project_root)), ("metadata", Path(metadata_root))):
         for path, info in _walk_lstat(root):
-            if path.parent == root and path.name in DB_FAMILY:
+            if label == "metadata" and path.parent == root and path.name in DB_FAMILY:
                 continue
             rel = f"{label}/{path.relative_to(root).as_posix()}"
             if stat.S_ISLNK(info.st_mode):
@@ -130,7 +131,7 @@ class CellResult:
     `agrees` is the recovery model comparison's answer, and is `True` when the comparison did not
     apply (no durable record, or a refusal that never reached the classifier) -- read
     `counts["classified"]` to tell "agreed" from "not compared". `halted` is true when
-    the lease entry ended in `TransactionHalted`, which is *not* a disagreement: the specification "cells where the recovery model halts assert the halt agrees and is preserved".
+    recovery at the lease entry halted, whatever the hook made of it, which is *not* a disagreement: the specification "cells where the recovery model halts assert the halt agrees and is preserved".
 
     `projection`/`model_projection` are the durable and reduced projections (the specification
     widened shape: state, commit decision, rollback result, halt diagnostic, journals,
@@ -183,7 +184,7 @@ def world_tree(project_root: str | Path, metadata_root: str | Path) -> WorldTree
     groups: dict[tuple[int, int], list[str]] = {}
     for label, root in (("project", Path(project_root)), ("metadata", Path(metadata_root))):
         for path, info in _walk_lstat(root):
-            if path.parent == root and path.name in DB_FAMILY:
+            if label == "metadata" and path.parent == root and path.name in DB_FAMILY:
                 continue
             rel = f"{label}/{path.relative_to(root).as_posix()}"
             if stat.S_ISLNK(info.st_mode):
@@ -327,6 +328,20 @@ def _call(observe: Callable[[], object]) -> Outcome:
         return Outcome(OBSERVED, value=observe())
     except Exception as raised:  # noqa: BLE001 - what the hook raised is the outcome being judged
         return hook_outcome(raised)
+
+
+def _hidden_halt(outcome: Outcome, record: StoredRecord | None) -> Outcome | None:
+    """The halt a hook ended over without raising it, as an honest hook would have ended,
+    or `None` where `record` holds none.
+
+    A halt ends the entry: nothing of the root may be read past it. It is read here from
+    where recovery froze it, the root's own record, so a halt the hook met in another root
+    and handled is not taken for this one's, and one met in another process is not missed.
+    """
+    if outcome.kind not in (OBSERVED, REFUSAL) or record is None:
+        return None
+    frozen = record.halt_diagnostic if record.halt_diagnostic is not None else record.assembly_halt
+    return None if frozen is None else hook_outcome(TransactionHalted(frozen))
 
 
 class RecoverySpy:
@@ -520,7 +535,9 @@ def run_cell(
 
     A cell whose hook **halted** is not observed. A halt that arrived through the
     classifier must agree with the recovery model's fixed point; one raised before
-    classification must have been frozen durably in the record.
+    classification must have been frozen durably in the record. The halt is read from the
+    record too, not only from the hook: a hook that returned a value or raised a refusal
+    over one is judged as halted, and hiding it is a side-assertion failure.
 
     A cell whose reconstructed world denies the engine access to one of its own leaves
     (a **refusal**) asserts determinism only: the second pass must refuse identically and
@@ -585,8 +602,27 @@ def run_cell(
                 f"the hook raised {first.reason}, which is neither a halt nor an access refusal",
             ),
         )
-    refusal = first.reason if first.kind == REFUSAL else None
-    halted = first.kind == HALT
+    world = world_tree(project_root, metadata_root)
+    digest = world_digest(project_root, metadata_root)
+    txid = None if act is None else act.txid
+    facts: dict | None = None
+    try:
+        facts = inspect(project_root, metadata_root, storage, allowlist, txid)
+    except Exception:
+        # A world that refused the hook may refuse this read as well: no halt can then be
+        # told from it, and the refusal is judged as one.
+        if first.kind != REFUSAL:
+            raise
+    if first.kind == REFUSAL:
+        # The hook may have been refused before it made the lock file this read makes.
+        digest = world_digest(project_root, metadata_root)
+    hidden = None if facts is None else _hidden_halt(first, facts["record"])
+    judged = first if hidden is None else hidden
+    if hidden is not None:
+        gave = f"returned {first.value!r}" if first.kind == OBSERVED else f"raised the refusal {first.reason}"
+        failures.append(f"recovery halted and the hook {gave}: {hidden.reason}")
+    refusal = judged.reason if judged.kind == REFUSAL else None
+    halted = judged.kind == HALT
     if refusal is not None:
         counts["refused"] = 1
         if not inaccessible:
@@ -600,9 +636,6 @@ def run_cell(
     counts["plan_halted"] = int(halted and bool(captured))
     counts["assembly_halted"] = int(halted and not captured)
     counts["classified"] = len(captured)
-
-    world = world_tree(project_root, metadata_root)
-    digest = world_digest(project_root, metadata_root)
 
     if refusal is not None:
         second = _call(observe)
@@ -632,9 +665,7 @@ def run_cell(
     if len(captured) > 1:
         failures.append(f"classify_recovery ran {len(captured)} times in one entry")
 
-    facts = inspect(
-        project_root, metadata_root, storage, allowlist, None if act is None else act.txid
-    )
+    assert facts is not None  # only a refusal goes unread, and it has returned
     projection = facts["projection"]
     fixed_point = model_projection(*captured[0]) if captured else None
     disagreement: str | None = None
@@ -750,16 +781,14 @@ def run_cell(
             if second.kind != OBSERVED
             else f"the second pass observed {second.value!r} where the first ended {first.kind}"
         )
-    elif halted and second.reason != first.reason:
+    elif first.kind == HALT and second.reason != first.reason:
         violation = f"the second pass halted on {second.reason!r} where the first halted on {first.reason!r}"
-    elif not halted and second.value != first.value:
+    elif first.kind == OBSERVED and second.value != first.value:
         violation = (
             f"the second pass observed {second.value!r} where the first observed {first.value!r}"
         )
     if violation is None:
-        again = inspect(
-            project_root, metadata_root, storage, allowlist, None if act is None else act.txid
-        )
+        again = inspect(project_root, metadata_root, storage, allowlist, txid)
         if again["projection"] != projection:
             violation = (
                 f"the second pass moved the projection: {projection!r} -> "
@@ -785,7 +814,7 @@ def run_cell(
         second_pass_violation=violation,
         side_assertion_failures=tuple(failures),
         observation=None if halted else first.value,
-        unobserved=(HALT, first.reason or "") if halted else None,
+        unobserved=(HALT, judged.reason or "") if halted else None,
         residue=residue,
         record=record,
     )

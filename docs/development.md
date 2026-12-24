@@ -116,10 +116,15 @@ assert report.verdict == "zero-violation"
   and neither directory of the root under cut may hold the other.
 - **The workspace** bounds what a sweep may destroy. By default each state is rebuilt in place, at
   the recorded paths, because the store binds its root's path. Before every rebuild the harness
-  checks that the workspace is the one this process allocated, that both directories of the root
-  are the ones it recorded or last rebuilt, and that no bystander overlaps them. A failed check
-  raises `WorkspaceRefused` before anything is removed. `workspace.discard()` runs the same checks,
-  removes the roots and returns whatever else it left there. A real root never belongs in one.
+  checks that the workspace is the one this process allocated, that the directories of every root
+  recorded in it are the ones it recorded or last rebuilt, and that every bystander directory is the
+  one that was there when its recording began, or the harness's own rebuild of it, and overlaps
+  nothing the harness removes. A failed check raises `WorkspaceRefused` before anything is removed.
+  A sweep given `roots` instead rebuilds each state in the absent or empty directories that callable
+  names, and removes them once the state is judged; it runs the same checks before both steps, and
+  removes nothing either if a directory is no longer the one it rebuilt in.
+  `workspace.discard()` runs the workspace checks, removes the roots and returns whatever else it
+  left there. A real root never belongs in one.
 - **The patcher** must be made for the call. `record` and `sweep` undo every patch on it, the
   caller's included, by calling `patcher.undo()`; pass a new `pytest.MonkeyPatch()`, never a shared
   fixture.
@@ -137,7 +142,7 @@ assert report.verdict == "zero-violation"
 |---|---|
 | `zero-violation` | Every covered position was observed on both entries and matched `expect`, with no residue. |
 | `inconclusive` | Nothing contradicted `expect`, but some positions could not be observed: recovery halted as its model says it must, or refused access for an explained reason. Each is listed in `report.unobserved`. It certifies nothing. |
-| `violation` | A disagreement, a change on the second entry, a failed side check or residue at a path of an undecided act. |
+| `violation` | A disagreement, a change on the second entry, a failed side check or residue at a path of an undecided act. A reader that returns a value, or raises a refusal, where recovery halted is one: its answer is not an observation. |
 
 ### Pinning known unobserved positions
 
