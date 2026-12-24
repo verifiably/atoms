@@ -1,3 +1,4 @@
+from dataclasses import replace
 from itertools import product
 from typing import cast
 
@@ -440,6 +441,7 @@ def _file_entry(name: str, *, pre: FileState, post: FileState):
         "post": post,
         "same": pre,
         "prefix": _PREFIX,
+        "unsealed": replace(post, mode=0o600),
         "external": _EXTERNAL,
         "diverged": _EXTERNAL,
     }
@@ -458,6 +460,11 @@ def _file_relation(
     staging_name: str,
     journal: JournalState,
 ):
+    if staging_name == "unsealed" and (
+        journal in {JournalState.STARTED, JournalState.UNDO_STARTED}
+        or (journal is JournalState.PRESERVING and type(effect) is CreateFileNoClobber)
+    ):
+        return FileBuildRelation.EXACT
     if journal is not JournalState.STARTED and not (
         type(effect) is CreateFileNoClobber and journal is JournalState.PRESERVING
     ):

@@ -93,6 +93,7 @@ class PositionIdentity:
     offset: int
     survivors: tuple[ReducedKey, ...]
     pending: tuple[ReducedKey, ...]
+    predecessors: tuple[ReducedKey, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,7 @@ class Position:
     stage: str | None
     decided: bool
     identity: PositionIdentity | None
+    predecessors: frozenset[UnitKey] = frozenset()
 
 
 # --- stages --------------------------------------------------------------------------------
@@ -244,7 +246,7 @@ def _engine_class(path: str | None) -> str:
     return OTHER
 
 
-def reduce_keys(stream: Stream, txid: str, effects: Sequence[Effect]) -> dict[tuple, ReducedKey]:
+def reduce_keys(stream: Stream, txid: str, effects: Sequence[Effect], *, match_parent: bool = False) -> dict[tuple, ReducedKey]:
     """Every unit key of `stream`, reduced to its kind and the role of its leaf.
 
     An entry key concerns a name in a directory; a data or metadata key concerns an
@@ -263,12 +265,16 @@ def reduce_keys(stream: Stream, txid: str, effects: Sequence[Effect]) -> dict[tu
     """
     live: dict[str, tuple[str, str]] = {}
     scratch: dict[str, tuple[str, str]] = {}
+    parents: dict[str, str] = {}
     for effect in effects:
         found = occurrences(effect)
         for occurrence in found:
             live[f"project/{occurrence.path}"] = (effect.effect_id, LIVE if len(found) == 1 else occurrence.role)
         for role in sorted(SCRATCH_ROLES):
-            scratch[scratch_leaf(txid, effect.effect_id, role)] = (effect.effect_id, role)
+            leaf = scratch_leaf(txid, effect.effect_id, role)
+            scratch[leaf] = (effect.effect_id, role)
+            if match_parent and len(found) == 1 and role in ("staging", "tombstone"):
+                parents[leaf] = f"project/{found[0].path}".rpartition("/")[0]
 
     labels = {token: label for label, token in stream.roots.items()}
     entries = dict(stream.seed_entries)
@@ -293,7 +299,10 @@ def reduce_keys(stream: Stream, txid: str, effects: Sequence[Effect]) -> dict[tu
         if slot not in classified:
             parent = path_of(slot[0])
             path = None if parent is None else f"{parent}/{slot[1]}"
-            effect_leaf = scratch.get(slot[1]) or (None if path is None else live.get(path))
+            own_slot = slot[1] not in parents or parent == parents[slot[1]]
+            effect_leaf = scratch.get(slot[1]) if own_slot else None
+            if effect_leaf is None and path is not None:
+                effect_leaf = live.get(path)
             classified[slot] = _engine_class(path) if effect_leaf is None else effect_leaf
         return classified[slot]
 
@@ -356,6 +365,7 @@ class PositionLabels:
         stages: Sequence[Stage],
         decision: int | None,
         first_cut: int,
+        *, match_parent: bool = False,
     ) -> None:
         prepared = [stage.position for stage in stages if stage.kind == "commit" and stage.name == PREPARED]
         if len(prepared) != 1:
@@ -366,7 +376,7 @@ class PositionLabels:
         self._stages = tuple(stages)
         self._positions = [stage.position for stage in self._stages]
         self._decision = decision
-        self._reduced = reduce_keys(stream, txid, effects)
+        self._reduced = reduce_keys(stream, txid, effects, match_parent=match_parent)
         self._pending: dict[int, tuple[ReducedKey, ...]] = {}
 
     def stage_at(self, cut: int) -> tuple[str, int]:
@@ -390,8 +400,12 @@ class PositionLabels:
             self._pending[cut] = reduced
         return self._pending[cut]
 
+    def reduced(self, key: tuple) -> ReducedKey:
+        return self._reduced[key]
+
     def label(
-        self, cut: int, survivors: frozenset[UnitKey], chosen: Sequence[tuple], pending: Sequence[tuple]
+        self, cut: int, survivors: frozenset[UnitKey], chosen: Sequence[tuple], pending: Sequence[tuple],
+        predecessors: frozenset[UnitKey] = frozenset(),
     ) -> Position:
         """The position at `cut` whose survivors are `survivors`. `pending` is the cut's
         pending keys without those only capability probes touch, and `chosen` the ones of
@@ -402,5 +416,6 @@ class PositionLabels:
             offset=cut - since,
             survivors=tuple(sorted((self._reduced[key] for key in chosen), key=_order)),
             pending=self._pending_at(cut, pending),
+            predecessors=tuple(sorted(map(self.reduced, predecessors), key=_order)),
         )
-        return Position(cut, survivors, name, self._decision is not None and cut >= self._decision, identity)
+        return Position(cut, survivors, name, self._decision is not None and cut >= self._decision, identity, predecessors)

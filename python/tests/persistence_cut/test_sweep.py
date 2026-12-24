@@ -463,7 +463,7 @@ def test_the_public_sweep_always_projects_the_acts_txid(volume, monkeypatch):
 
     def noting(stream, cells, **options) -> SweepReport:
         passed.update(options, stream=stream, cells=cells)
-        return SweepReport(cells=len(cells))
+        return SweepReport(cells=len(cells), positions_covered=sum(len(c.positions) for c in cells))
 
     monkeypatch.setattr(sweep_module, "sweep_cells", noting)
 

@@ -23,7 +23,7 @@ from atoms.core.effects import (
     MoveNoClobber,
     ReplaceFile,
 )
-from atoms.core.fingerprint import ABSENT, DirectoryState
+from atoms.core.fingerprint import ABSENT, DirectoryState, FileState
 from atoms.core.recovery import (
     OBSERVED_ABSENT,
     CommitDecision,
@@ -169,13 +169,13 @@ def deep_directory_spec() -> TransactionSpec:
     )
 
 
-def replace_spec() -> TransactionSpec:
+def replace_spec(post: FileState = POST, pre: FileState = PRE) -> TransactionSpec:
     return build_spec(
         consumer_tag="test",
         intent_digest="sha256:" + "4" * 64,
-        initial_surface={"d/f.txt": PRE},
-        final_surface={"d/f.txt": POST},
-        effects=[ReplaceFile(effect_id="e1", path="d/f.txt", pre=PRE, post=POST)],
+        initial_surface={"d/f.txt": pre},
+        final_surface={"d/f.txt": post},
+        effects=[ReplaceFile(effect_id="e1", path="d/f.txt", pre=pre, post=post)],
     )
 
 
@@ -206,13 +206,13 @@ def move_spec() -> TransactionSpec:
     )
 
 
-def create_file_spec() -> TransactionSpec:
+def create_file_spec(post: FileState = POST) -> TransactionSpec:
     return build_spec(
         consumer_tag="test",
         intent_digest="sha256:" + "7" * 64,
         initial_surface={"d/f.txt": ABSENT},
-        final_surface={"d/f.txt": POST},
-        effects=[CreateFileNoClobber(effect_id="e1", path="d/f.txt", post=POST)],
+        final_surface={"d/f.txt": post},
+        effects=[CreateFileNoClobber(effect_id="e1", path="d/f.txt", post=post)],
     )
 
 

@@ -94,6 +94,34 @@ def _configure_store_cut(config: dict, events: list[str]) -> None:
     _StoreTransaction._run_barrier = before
 
 
+def _cut_staging_mode(config: dict, project_root: str):
+    """Interrupt the actual final chmod of the effect, even for a zero-byte build."""
+    from pathlib import Path
+
+    from tests.fixtures.store.store_support import file_state
+
+    os.umask(0o022)
+    payload = bytes.fromhex(config["staged_payload"])
+    post = file_state(payload)
+    spec = (
+        create_file_spec(post) if config["variant"] == "create"
+        else replace_spec(post, file_state(b"before", config["pre_mode"]))
+    )
+    set_mode = LinuxBackend.set_mode
+
+    def interrupt(self, fd, mode):
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path.parent == Path(project_root) / "d" and path.name.endswith(".e1.staging"):
+            assert mode == post.mode and os.pread(fd, len(payload) + 1, 0) == payload
+            if config["mode_cut"] == "after":
+                set_mode(self, fd, mode)
+            os.kill(os.getpid(), signal.SIGKILL)
+        set_mode(self, fd, mode)
+
+    LinuxBackend.set_mode = interrupt
+    return spec, DictPayloads({digest_of(payload): payload})
+
+
 def main(project_root: str, metadata_root: str) -> int:
     config = json.loads(os.environ["ATOMS_EXECUTE_CONFIG"])
     raw = LinuxBackend()
@@ -186,8 +214,11 @@ def main(project_root: str, metadata_root: str) -> int:
         if config.get("projection"):
             result["projection"] = projection
     else:
-        spec = entry.build_spec() if entry is not None else _spec(config["variant"])
-        payloads = entry.payloads() if entry is not None else _payloads(config["variant"])
+        if "mode_cut" in config:
+            spec, payloads = _cut_staging_mode(config, project_root)
+        else:
+            spec = entry.build_spec() if entry is not None else _spec(config["variant"])
+            payloads = entry.payloads() if entry is not None else _payloads(config["variant"])
         outcome = run_transaction(
             backend, project_root, metadata_root, STORAGE, spec, payloads
         )

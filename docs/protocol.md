@@ -295,8 +295,8 @@ leased stack removes them, not `resolve`.
 5. **Approval** — recompiles `spec_json`, decodes `approval_evidence`, and compares the recorded directory topology with the live one. A difference takes
    the assembly halt path below.
 6. **Snapshot observation (`_observe_snapshot`)** — inspects the live state and inode identity (`(dev, ino)`) of every effect path and scratch path. An
-   engine-created hardlink anchor is part of the effect's tuple, so recovery accepts a regular file while its anchor exists. A `STARTED` replacement or
-   creation whose staging file is incomplete is compared with its blob.
+   engine-created hardlink anchor is part of the effect's tuple, so recovery accepts a regular file while its anchor exists. For a possible unfinished file build,
+   recovery compares the observed staging descriptor with the planned blob.
 7. **Classification (`classify_recovery` in `atoms.core.recovery.classifier`)** — maps the snapshot to a plan or a `HaltPlan`, without side effects.
 8. **Plan execution (`run_plan`)** — applies the plan as described under [Plan execution and halts](#plan-execution-and-halts).
 
@@ -326,12 +326,12 @@ outside these rules halts.
 | any | `PENDING` | Scratch absent, target in an admissible frontier state | No action |
 | any | `PENDING` | Scratch absent, target drifted | Preserve the target |
 | any | `UNDONE` | Scratch absent, target in an admissible frontier state | No action |
-| `replace_file` | `STARTED`, `UNDO_STARTED` | Target `pre`; staging absent, partial, or `post` | Remove any staging |
+| `replace_file` | `STARTED`, `UNDO_STARTED` | Target `pre`; staging absent, unfinished, or `post` | Remove any staging |
 | `replace_file` | `STARTED`, `DONE`, `UNDO_STARTED` | Target `post`, staging `pre` | Exchange back, remove staging |
 | `replace_file` | `STARTED` | Target `post`, staging external | Exchange back so the external bytes return to the target, remove staging, preserve |
-| `create_file_no_clobber` | `STARTED`, `UNDO_STARTED` | Target absent; staging absent, partial, or `post` | Remove any staging |
+| `create_file_no_clobber` | `STARTED`, `UNDO_STARTED` | Target absent; staging absent, unfinished, or `post` | Remove any staging |
 | `create_file_no_clobber` | `STARTED`, `DONE`, `UNDO_STARTED` | Target `post`, staging absent | Move the target to staging, remove it |
-| `create_file_no_clobber` | `STARTED` | Target `post` with staging present, or target external; staging absent, partial, or `post` | Remove any staging, preserve the target |
+| `create_file_no_clobber` | `STARTED` | Target `post` with staging present, or target external; staging absent, unfinished, or `post` | Remove any staging, preserve the target |
 | `delete_path` | `STARTED`, `DONE`, `UNDO_STARTED` | Target absent, tombstone `pre` | Move the tombstone back |
 | `delete_path` | `STARTED`, `UNDO_STARTED` | Target `pre`, tombstone absent | No filesystem change |
 | `move_no_clobber` | `STARTED`, `DONE`, `UNDO_STARTED` | Source absent; destination and anchor one inode holding `source_pre` | Move the destination back, remove the anchor |
@@ -350,7 +350,7 @@ On resuming `PRESERVING`, each of these decisions preserves the target or move d
 | --- | --- | --- |
 | Replacement with distinct states | Target `post`, external staging | Exchange once, remove postimage staging |
 | Same replacement after exchange | External target, staging `post` or absent | Remove remaining staging |
-| File creation | Target `post` or external, staging partial, `post` or absent | Remove remaining staging |
+| File creation | Target `post` or external, staging unfinished, `post` or absent | Remove remaining staging |
 | Move | Source `source_pre`, external destination, anchor absent or the same inode as source | Remove remaining anchor |
 | Directory creation | Target `post` or external, work absent or an attributable empty directory with a different identity | Remove remaining work |
 
@@ -365,9 +365,22 @@ A regular file staged for creation requires comparison with the postimage blob i
 and `PRESERVING`, including a fresh comparison before removal. For `PRESERVED`, unexpected
 staging halts rollback without a blob comparison.
 
-A partial staging file is a strict byte prefix of the postimage blob, including an empty file for a nonempty blob. Recovery compares the bytes again
+An unfinished build can be a strict byte prefix of the postimage blob, including an empty file for a nonempty blob. Recovery compares the bytes again
 if it finds short staging beside the unchanged target in `UNDO_STARTED`. Divergent bytes halt recovery and leave the evidence intact.
 A prefix may itself match the replacement preimage.
+
+A writer can also die between the last write and the final mode change. The reserved
+staging name then counts as unfinished if it holds a readable regular file at exactly
+`0600`, the final mode differs, and length, digest and a byte comparison all match the
+postimage, including for an empty file. Any live entry must be distinct. The same rule
+covers equal-state and mode-only replacement with the original target intact, even when
+the staged file matches the preimage. It authorizes only scratch removal in the unfinished
+rows above. A masked creation mode earns no additional authority. An outsider who writes
+identical bytes at that mode in the reserved slot can be indistinguishable from the writer.
+
+Recovery repeats the comparison after restarting undo or preservation and again before
+removal. A changed precondition halts before unlink. Existing stored halts keep their
+diagnostic.
 
 A work directory is attributable when it holds the effect's postimage, or is an empty
 directory with no permissions beyond `0o700`. A directory that recovery would remove but that is not empty halts with `directory_not_empty`. When a

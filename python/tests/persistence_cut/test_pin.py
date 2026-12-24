@@ -74,11 +74,8 @@ EXCHANGE = "exchange-half-durable"
 UNDO = "undo-half-durable"
 UNRECOGNISED = "unrecognised"
 
-# Every position of the known-halts stand-in that recovery halts at, and why. Both causes
-# are the engine's own behaviour and are tracked by atoms-7ab174, which removes entries
-# from this pin with whatever it changes; nothing here fixes or works around either. The
-# pin is never widened to make a test pass.
-KNOWN_HALTS: tuple[tuple[PositionIdentity, str], ...] = (
+# Historical identities remain an independent oracle for the newly observed positions.
+FORMER_STAGING: tuple[tuple[PositionIdentity, str], ...] = (
     (
         PositionIdentity(
             stage="file-0-started",
@@ -167,6 +164,10 @@ KNOWN_HALTS: tuple[tuple[PositionIdentity, str], ...] = (
         ),
         "staging-at-creation-mode",
     ),
+)
+
+# The sole split exchange still makes the independent sweep inconclusive.
+KNOWN_HALTS: tuple[tuple[PositionIdentity, str], ...] = (
     (
         PositionIdentity(
             stage="pointer-started",
@@ -195,6 +196,7 @@ class PinnedSweep:
     cells: tuple[Cell, ...]
     report: SweepReport
     observed: tuple[object, ...]
+    judged: tuple[PositionIdentity, ...]
 
     def cell(self, identity: PositionIdentity) -> Cell:
         """The state that stands for the position `identity` names."""
@@ -239,14 +241,21 @@ def pinned() -> Iterator[PinnedSweep]:
             observed.append(value)
             return value
 
-        report = swept(recording, observe=observe, expect=_owed)
-        yield PinnedSweep(recording, cells, report, tuple(observed))
+        judged: list[PositionIdentity] = []
+
+        def expect(position: Position) -> str:
+            assert position.identity is not None
+            judged.append(position.identity)
+            return _owed(position)
+
+        report = swept(recording, observe=observe, expect=expect)
+        yield PinnedSweep(recording, cells, report, tuple(observed), tuple(judged))
 
 
 def _pin_of(cell: Cell) -> Pin:
     """The part of the pin that `cell`'s positions are."""
     identities = {position.identity for position in cell.positions}
-    found = [entry for entry in KNOWN_HALTS if entry[0] in identities]
+    found = [entry for entry in (*FORMER_STAGING, *KNOWN_HALTS) if entry[0] in identities]
     assert len(found) == len(identities), "the state stands for a position that is not pinned"
     return found
 
@@ -272,6 +281,9 @@ def test_the_known_halts_match_their_pin(pinned):
 
     assert report.verdict == "inconclusive"
     assert report.check_pin(KNOWN_HALTS) == ()
+    assert len(FORMER_STAGING) == 8
+    assert all(pinned.judged.count(identity) == 1 for identity, _ in FORMER_STAGING)
+    assert len(pinned.observed) == 2 * (report.cells - report.halted_cells)
     assert [(entry.identity, entry.kind, halt_cause(entry)) for entry in report.unobserved] == [
         (identity, "halt", cause) for identity, cause in KNOWN_HALTS
     ]
@@ -367,19 +379,20 @@ def test_a_disagreement_elsewhere_fails_a_pinned_sweep(pinned):
 def test_a_same_stage_substitution_fails(pinned):
     """The two staging positions of a stage have one stage, one set of survivors and one
     cause. A match on those alone would let either stand for the other."""
-    (first, cause), (second, partner_cause) = KNOWN_HALTS[2:4]
+    (first, cause), (second, partner_cause) = FORMER_STAGING[2:4]
     assert (first.stage, first.survivors, cause) == (second.stage, second.survivors, partner_cause)
 
-    # The other partner's pending keys under this one's offset: a position nothing has.
+    # A deliberately divergent file gives this same pair actual unobserved positions.
+    cell = pinned.cell(first)
+    report = _divergent_sweep(pinned, cell)
     swapped = dataclasses.replace(first, pending=second.pending)
-    mismatches = pinned.report.check_pin((*KNOWN_HALTS[:2], (swapped, cause), *KNOWN_HALTS[3:]))
-    assert len(mismatches) == 2, mismatches
+    mismatches = report.check_pin(((swapped, cause), (second, cause)))
     assert any(repr(first) in mismatch and "not pinned" in mismatch for mismatch in mismatches)
     assert any(repr(swapped) in mismatch and "not unobserved" in mismatch for mismatch in mismatches)
 
     # A second copy of the partner in this one's place.
     with pytest.raises(ValueError, match="twice"):
-        pinned.report.check_pin((*KNOWN_HALTS[:2], (second, cause), *KNOWN_HALTS[3:]))
+        report.check_pin(((second, cause), (second, cause)))
 
 
 def test_a_pin_naming_no_known_cause_is_refused(pinned):
@@ -433,52 +446,56 @@ def test_an_unobserved_entry_carries_the_facts_of_its_halt(pinned):
     entries = {entry.identity: entry for entry in pinned.report.unobserved}
     absent = LeafState("absent")
     prior, new = _published(b"seed", 0o644), _published(NEXT.encode(), 0o644)
-    created = _published(NEXT.encode(), 0o600)
-
-    staging = entries[KNOWN_HALTS[6][0]].facts
-    staged = (
-        EntryFacts("pointer", "live", prior, None),
-        EntryFacts("pointer", "staging", created, "exact"),
-    )
-    assert staging is not None
-    assert (staging.effect_id, staging.reason) == ("pointer", "effect_tuple_unattributable")
-    assert staging.expected == staging.observed == staged
-    assert staging.staging_creation_mode == 0o600
-    assert staging.images == (EffectImage("live", preimage=prior, postimage=new),)
-    # Both leaves are files, so the diagnostic relates them, on each side.
-    assert [
-        (relation.side, relation.left, relation.right, relation.relation) for relation in staging.relations
-    ] == [
-        (side, ("pointer", "live"), ("pointer", "staging"), "different") for side in ("expected", "observed")
-    ]
-
-    exchange = entries[KNOWN_HALTS[8][0]].facts
+    exchange = entries[KNOWN_HALTS[0][0]].facts
     assert exchange is not None
     assert exchange.observed == (
         EntryFacts("pointer", "live", new, None),
         EntryFacts("pointer", "staging", absent, None),
     )
     assert exchange.relations == ()
-    assert exchange.images == staging.images
+    assert exchange.images == (EffectImage("live", preimage=prior, postimage=new),)
+
+
+def test_historical_build_diagnostic_retains_entries_and_identity_relations():
+    entry = _halted(REPLACES, OLD, STAGED, build=EXACT, related=IdentityRelation.DIFFERENT)
+    staging = entry.facts
+    assert staging is not None
+    assert staging.staging_creation_mode == CREATED_AT
+    assert staging.observed == (
+        EntryFacts("op-1", "live", _published(b"old", PUBLISHED_AT), None),
+        EntryFacts("op-1", "staging", _published(b"new", CREATED_AT), "exact"),
+    )
+    assert [(r.side, r.left, r.right, r.relation) for r in staging.relations] == [
+        (side, ("op-1", "live"), ("op-1", "staging"), relation)
+        for side, relation in [("expected", "same"), ("observed", "different")]
+    ]
+    assert halt_cause(entry) == STAGING
 
 
 def test_the_facts_hold_no_run_data(pinned):
     created = next(effect.path for effect in pinned.recording.effects if isinstance(effect, CreateDirectory))
 
-    for entry in pinned.report.unobserved:
+    identity = next(identity for identity, _ in FORMER_STAGING if identity.stage == "file-0-started")
+    cell = pinned.cell(identity)
+
+    def rewrite(project_root, metadata_root):
+        (project_root / created / scratch_leaf(pinned.recording.txid, "file-0", "staging")).write_bytes(b"wrong")
+
+    report = swept_cells(pinned.recording, (cell,), expect=_owed, after_rebuild=rewrite)
+    for entry in (*report.unobserved, *pinned.report.unobserved):
         assert entry.facts is not None
         assert pinned.recording.txid not in repr(entry.facts)
         assert created not in repr(entry.facts)
     # The file in the directory made under a new name each run is among them, and the
     # engine's own text, kept beside the facts for diagnosis, does name it.
-    assert created in pinned.report.unobserved[0].reason
+    assert created in report.unobserved[0].reason
 
 
 def test_the_facts_are_in_the_json_report(pinned):
     document = json.loads(json.dumps(pinned.report.to_json()))
 
     assert len(document["unobserved"]) == len(KNOWN_HALTS)
-    entry = document["unobserved"][8]
+    entry = document["unobserved"][0]
     assert entry["identity"]["stage"] == "pointer-started"
     new = {**dataclasses.asdict(_published(NEXT.encode(), 0o644))}
     prior = {**dataclasses.asdict(_published(b"seed", 0o644))}
@@ -503,7 +520,7 @@ def test_the_facts_are_in_the_json_report(pinned):
 def test_a_halt_with_no_diagnostic_has_no_facts(pinned):
     """An assembly halt is raised before recovery classifies anything: here the directory
     the store works in is not the one the act's record approved."""
-    cell = pinned.cell(KNOWN_HALTS[2][0])
+    cell = pinned.cell(FORMER_STAGING[2][0])
 
     def replace_the_directory(project_root: Path, metadata_root: Path) -> None:
         approved, aside = metadata_root / WORK_PARENT, metadata_root / "aside"
@@ -527,7 +544,7 @@ def test_a_bare_streams_halt_has_no_facts_and_takes_no_pin(pinned):
     """With no act named, whose record is read is not known, so no facts are given; and
     the report has no stages to place a pinned position by."""
     recording = pinned.recording
-    cell = dataclasses.replace(pinned.cell(KNOWN_HALTS[8][0]), positions=())
+    cell = dataclasses.replace(pinned.cell(KNOWN_HALTS[0][0]), positions=())
 
     report = sweep_cells(
         recording.stream,
@@ -548,7 +565,7 @@ def test_a_bare_streams_halt_has_no_facts_and_takes_no_pin(pinned):
 
 def test_a_state_with_no_position_carries_its_facts_and_matches_no_pin(pinned):
     """A cell a caller designated by hand stands for no enumerated position."""
-    cell = dataclasses.replace(pinned.cell(KNOWN_HALTS[8][0]), positions=())
+    cell = dataclasses.replace(pinned.cell(KNOWN_HALTS[0][0]), positions=())
 
     report = swept_cells(pinned.recording, (cell,), expect=_owed)
 
@@ -565,15 +582,8 @@ def _engine_reasons(report: SweepReport) -> set[str]:
     return {entry.facts.reason for entry in report.unobserved if entry.facts is not None}
 
 
-def test_divergent_staging_bytes_are_unrecognised(pinned):
-    """The same cut, survivors, progress and engine reason as a pinned position, and other
-    bytes of the same length at the same mode: not the known cause."""
+def _divergent_sweep(pinned, cell):
     recording = pinned.recording
-    cell = pinned.cell(KNOWN_HALTS[2][0])
-    pin = _pin_of(cell)
-    honest = swept_cells(recording, (cell,), expect=_owed)
-    assert honest.check_pin(pin) == ()
-
     def rewrite(project_root: Path, metadata_root: Path) -> None:
         staged = project_root / scratch_leaf(recording.txid, "file-1", "staging")
         mode, held = staged.stat().st_mode, staged.read_bytes()
@@ -582,11 +592,20 @@ def test_divergent_staging_bytes_are_unrecognised(pinned):
         assert staged.stat().st_mode == mode
         assert staged.stat().st_size == len(held)
 
-    report = swept_cells(recording, (cell,), expect=_owed, after_rebuild=rewrite)
+    return swept_cells(recording, (cell,), expect=_owed, after_rebuild=rewrite)
+
+
+def test_divergent_staging_bytes_are_unrecognised(pinned):
+    """Different bytes of the same length and mode still halt at these positions."""
+    cell = pinned.cell(FORMER_STAGING[2][0])
+    pin = _pin_of(cell)
+    honest = swept_cells(pinned.recording, (cell,), expect=_owed)
+    assert honest.verdict == "zero-violation"
+    report = _divergent_sweep(pinned, cell)
 
     assert report.plan_halted_cells == 1
     assert report.verdict == "inconclusive"
-    assert _engine_reasons(report) == _engine_reasons(honest) == {"effect_tuple_unattributable"}
+    assert _engine_reasons(report) == {"effect_tuple_unattributable"}
     assert [entry.identity for entry in report.unobserved] == [identity for identity, _cause in pin]
     assert [halt_cause(entry) for entry in report.unobserved] == [UNRECOGNISED] * 2
     mismatches = report.check_pin(pin)
@@ -599,7 +618,7 @@ def test_a_foreign_staging_entry_is_unrecognised(pinned):
     Recovery preserves a foreign file it can read and settles, so the planted one cannot
     be read: then it halts for the engine reason the known cause has."""
     recording = pinned.recording
-    cell = pinned.cell(KNOWN_HALTS[8][0])
+    cell = pinned.cell(KNOWN_HALTS[0][0])
     pin = _pin_of(cell)
     honest = swept_cells(recording, (cell,), expect=_owed)
     assert honest.check_pin(pin) == ()

@@ -58,6 +58,7 @@ from atoms.core.recovery.snapshot import (
     RecoverySnapshot,
     ScratchNode,
     TopologyNode,
+    at_creation_mode,
     persistent_map,
     required_scratch_role,
     scratch_map,
@@ -351,6 +352,18 @@ def _remove_after_transform(
     return _remove_scratch(effect, transform.result_after)
 
 
+def _unfinished_write(observed: JointObservation, post: FileState) -> bool:
+    """Evidence for removing scratch only, never for a live postimage or an exchange."""
+    scratch = observed.scratch[0]
+    staging = scratch.entry
+    return (
+        type(staging) is ObservedFile
+        and at_creation_mode(staging.state, post)
+        and scratch.file_build_relation is FileBuildRelation.EXACT
+        and not _same_identity(observed.persistent[0].entry, staging)
+    )
+
+
 def _classify_noop_replace(
     snapshot: RecoverySnapshot,
     effect: ReplaceFile,
@@ -432,10 +445,22 @@ def _classify_replace(
         raise ProtocolError("replace classifier received the wrong effect variant")
     replace = cast(ReplaceFile, effect)
     observed = _joint(snapshot, replace)
+    live = observed.persistent[0].entry
+    journal = _journal(snapshot, replace.effect_id)
+    # For a mode-only change the interrupted build can itself equal PRE.
+    if (
+        snapshot.commit_decision is CommitDecision.UNCOMMITTED
+        and journal in {JournalState.STARTED, JournalState.UNDO_STARTED}
+        and type(live) is ObservedFile
+        and live.state == replace.pre
+        and _unfinished_write(observed, replace.post)
+    ):
+        return _decision(
+            EffectDecisionKind.REMOVE_SCRATCH, observed, steps=(_remove_scratch(replace, observed),)
+        )
     if replace.pre == replace.post:
         return _classify_noop_replace(snapshot, replace, observed)
 
-    live = observed.persistent[0].entry
     staging_observation = observed.scratch[0]
     staging = staging_observation.entry
     live_class = _classify_entry(
@@ -450,7 +475,6 @@ def _classify_replace(
         post=replace.post,
         build_relation=staging_observation.file_build_relation,
     )
-    journal = _journal(snapshot, replace.effect_id)
 
     if snapshot.commit_decision is CommitDecision.COMMITTED:
         if (
@@ -607,6 +631,16 @@ def _classify_create_file(
         ):
             return _decision(EffectDecisionKind.NO_ACTION, observed)
         return _halt(observed, observed)
+
+    if _unfinished_write(observed, create.post):
+        if live_class is EntryClass.ABSENT and journal in {JournalState.STARTED, JournalState.UNDO_STARTED}:
+            return _decision(
+                EffectDecisionKind.REMOVE_SCRATCH, observed, steps=(_remove_scratch(create, observed),)
+            )
+        if live_class in {EntryClass.POST, EntryClass.EXTERNAL} and journal in {
+            JournalState.STARTED, JournalState.PRESERVING,
+        }:
+            return _preserve_live(create, observed, remove_scratch=True)
 
     if journal in {JournalState.PRESERVING, JournalState.PRESERVED}:
         if live_class not in {EntryClass.POST, EntryClass.EXTERNAL}:

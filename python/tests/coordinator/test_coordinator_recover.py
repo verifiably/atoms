@@ -105,3 +105,33 @@ def test_authorization_mismatch_persists_the_factory_halt(leased) -> None:
         assert record is not None
         assert record.state is TransactionState.HALTED
         assert record.halt_diagnostic == result.diagnostic
+
+
+def test_full_build_changed_before_authorization_is_left_in_place(leased) -> None:
+    from pathlib import Path
+
+    from atoms.coordinator.descriptors import _build_descriptor_table
+    from atoms.core.recovery import EntryIdentity, FileBuildRelation, HaltReason, ObservedFile
+    from atoms.core.scratch import scratch_leaf
+    from tests.fixtures.coordinator.coordinator_support import prepared_with
+    from tests.fixtures.store.store_support import file_state
+
+    with leased() as lease:
+        approved, plan = prepared_with(
+            lease, state=TransactionState.APPLYING, journal=JournalState.STARTED,
+            staged=ObservedFile(file_state(AFTER, 0o600), EntryIdentity()), relation=FileBuildRelation.EXACT,
+        )
+        assert type(plan) is not HaltPlan
+        stage = Path(lease._binding.project_root_path) / "d" / scratch_leaf(approved.txid, "e1", "staging")
+        stage.write_bytes(b"other")
+        stage.chmod(0o600)
+        with (
+            lease._store.reopen_workspace(approved.txid) as workspace,
+            Observation(lease._binding.backend) as observation,
+            _build_descriptor_table(lease, approved, workspace, observation) as table,
+        ):
+            result = run_plan(lease, approved, table, plan)
+        assert type(result) is HaltPlan
+        assert result.diagnostic.reason is HaltReason.PLAN_PRECONDITION_CHANGED
+        assert result.diagnostic.observed[-1].file_build_relation is FileBuildRelation.DIVERGED
+        assert stage.read_bytes() == b"other"

@@ -11,8 +11,8 @@ Two variants, distinct on purpose:
   the mode the engine creates a staging file at, so a fully written staging file is
   already the postimage.
 - `"known-halts"` replaces a pointer the seed's earlier transaction published, with files
-  and the pointer at 0644, so the pointer's window carries the two halt causes tracked in
-  `atoms-7ab174`. Nothing here works around either.
+  and the pointer at 0644, so the sweep covers interrupted staging builds and
+  the independent model can still split the pointer exchange.
 
 In both, one published file sits in a directory the act creates under a name new on every
 run.

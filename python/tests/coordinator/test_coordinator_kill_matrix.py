@@ -700,3 +700,48 @@ def test_interrupted_preservation_survives_process_death(
 
         first = recover_once(1)
         assert recover_once(2) == first
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+@pytest.mark.parametrize("variant,payload,pre_mode,blocker", [
+    ("create", b"after", 0o644, None),
+    ("create", b"", 0o644, None),
+    ("create", b"after", 0o644, b"other"),
+    ("create", b"after", 0o644, b"after"),
+    ("replace", b"after", 0o644, None),
+    ("replace", b"", 0o644, None),
+    ("replace", b"before", 0o644, None),
+    ("replace", b"before", 0o600, None),
+])
+def test_interrupted_full_staging(ext4_volume, monkeypatch, side, variant, payload, pre_mode, blocker):
+    project, metadata = _roots(ext4_volume, "chmod")
+    _prepare(project, metadata, variant, monkeypatch)
+    live = project / "d/f.txt"
+    if variant == "replace":
+        live.chmod(pre_mode)
+    _child(project, metadata, {
+        "variant": variant, "mode_cut": side, "staged_payload": payload.hex(), "pre_mode": pre_mode,
+    }, killed=True)
+    stage, = live.parent.glob(".#~*.e1.staging")
+    assert stage.read_bytes() == payload
+    assert stage.stat().st_mode & 0o7777 == (0o600 if side == "before" else 0o644)
+    if blocker is not None:
+        with live.open("xb") as target:
+            target.write(blocker)
+            os.fchmod(target.fileno(), 0o644)
+    protected = live.stat() if live.exists() else None
+    expected = _world(project)
+    del expected[str(stage.relative_to(project))]
+    _child(project, metadata, {"recover": True, "store_cut": "after", "countdown": 2}, killed=True)
+    journal = "preserving" if blocker is not None else "undo_started"
+    assert _inspect_copied_store(metadata, ext4_volume / "cut") == ("rolling_back", [("e1", journal)])
+    assert stage.read_bytes() == payload
+    _assert_terminal(project, metadata, variant, committed=False, expected=expected)
+    if protected is not None:
+        assert os.path.samestat(live.stat(), protected)
+        assert live.stat().st_mode == protected.st_mode
+    with contextlib.closing(sqlite3.connect(metadata / "atoms.db")) as db:
+        result = "restored" if blocker is None else "external_drift_preserved"
+        assert db.execute("SELECT state, rollback_result FROM transaction_record").fetchall() == [
+            ("rolled_back", result)
+        ]
