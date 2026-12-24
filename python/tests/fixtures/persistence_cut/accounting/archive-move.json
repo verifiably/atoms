@@ -1,0 +1,15 @@
+{
+  "cells": 65,
+  "classified": 28,
+  "deduped": 84,
+  "halted": 1,
+  "no_record": 36,
+  "plan_halted": 1,
+  "probe_folded": 93,
+  "refused": 0,
+  "settled": 1,
+  "skips": {
+    "orphan-object-state": 9,
+    "remove-without-target": 25
+  }
+}

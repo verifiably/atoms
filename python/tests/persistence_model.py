@@ -3139,6 +3139,9 @@ class SweepReport:
     settled_cells: int = 0
     refused_cells: int = 0
     no_record_cells: int = 0
+    # `SweepAccounting.probe_folded`, carried through so the whole accounting of a sweep
+    # can be compared across a change to the model.
+    probe_folded: int = 0
     seconds: float = 0.0
 
 
@@ -3468,6 +3471,7 @@ class Sweeper:
             settled_cells=totals["settled"],
             refused_cells=totals["refused"],
             no_record_cells=totals["no_record"],
+            probe_folded=accounting.probe_folded,
             seconds=time.monotonic() - started,
         )
         print(

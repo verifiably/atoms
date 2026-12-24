@@ -39,9 +39,9 @@ and `host-budget run`); never call `pytest`, `ruff`, or `pyright` directly.
 
 ## Layout
 
-- `src/atoms/` — PEP 420 native namespace (`core`, `fs`, `store`, `chain`, `coordinator`).
-  `store` uses SQLite 3 WAL (`SCHEMA_VERSION = 4`); `coordinator/commands.py` is the
-  public surface.
+- `src/atoms/` — PEP 420 native namespace (`core`, `fs`, `store`, `chain`, `coordinator`,
+  `persistence_cut`). `store` uses SQLite 3 WAL (`SCHEMA_VERSION = 4`);
+  `coordinator/commands.py` is the public surface.
 - `tests/` — pytest suite (`chain/`, `coordinator/`, `core/`, `store/`, `fixtures/`, plus
   top-level architecture, conformance, and crash-model suites).
 - `tools/` — `certify/` (QEMU power-cut harness) and `check_doc_links.py`.
@@ -50,7 +50,7 @@ and `host-budget run`); never call `pytest`, `ruff`, or `pyright` directly.
 ## Rules
 
 - **PEP 420 native namespace.** Never add `src/atoms/__init__.py` (`pyproject.toml`
-  declares `import-namespaces = ["atoms"]` and `import-names` for the five subpackages).
+  declares `import-namespaces = ["atoms"]` and `import-names` for the six subpackages).
   Keep `py.typed` markers in subpackages intact (`tests/test_packaging.py`).
 - **Strict layers and facade boundary.** Dependencies point downward only
   (`coordinator -> {store, chain, fs, core}`; `{store, chain} -> {fs, core}`;

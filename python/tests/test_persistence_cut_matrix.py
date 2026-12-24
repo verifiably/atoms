@@ -2,11 +2,50 @@
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+
 import pytest
 
 MINIMAL = ("minimal-create", "minimal-replace", "minimal-delete", "minimal-move", "minimal-mkdir")
 COMPOUND = ("corpus-write", "archive-move", "caught-rollback", "caught-rollback-move")
 MOVE_BEARING = ("archive-move", "caught-rollback-move")
+
+ACCOUNTING = Path(__file__).parent / "fixtures" / "persistence_cut" / "accounting"
+
+
+def assert_accounting_identity(name: str, report) -> None:
+    """Compare one sweep's accounting with the baseline recorded for its scenario.
+
+    The baseline was captured before the generic model moved, so a move or a later change
+    that alters what a synthetic sweep enumerates or concludes fails here by field.
+    `ATOMS_ACCOUNTING_BASELINE=write` records the file instead of comparing.
+    """
+    observed = {
+        "cells": report.cells,
+        "deduped": report.deduped,
+        "skips": report.skips,
+        "probe_folded": report.probe_folded,
+        "classified": report.classified_cells,
+        "halted": report.halted_cells,
+        "plan_halted": report.plan_halted_cells,
+        "settled": report.settled_cells,
+        "refused": report.refused_cells,
+        "no_record": report.no_record_cells,
+    }
+    path = ACCOUNTING / f"{name}.json"
+    if os.environ.get("ATOMS_ACCOUNTING_BASELINE") == "write":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(observed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return
+    recorded = json.loads(path.read_text(encoding="utf-8"))
+    changed = {
+        field: {"recorded": recorded.get(field), "observed": observed.get(field)}
+        for field in sorted(recorded.keys() | observed.keys())
+        if recorded.get(field) != observed.get(field)
+    }
+    assert changed == {}, f"{name}: sweep accounting differs from the recorded baseline"
 
 
 @pytest.mark.parametrize("name", MINIMAL)
@@ -22,6 +61,7 @@ def test_every_cell_of_the_minimal_scenarios_agrees_with_recovery(name, cut_matr
     assert report.designated_failures == (), (
         "an unsabotaged sweep must raise no designated failure"
     )
+    assert_accounting_identity(name, report)
 
 
 def test_an_absent_approved_directory_freezes_a_node_missing_halt(
@@ -44,7 +84,6 @@ def test_an_absent_approved_directory_freezes_a_node_missing_halt(
     unchanged (`run_cell`'s own second-pass check).
     """
     import shutil
-    from pathlib import Path
 
     from atoms.core.assembly import AssemblyFindingKind, AssemblyHaltReason
     from tests.persistence_model import (
@@ -128,6 +167,7 @@ def test_every_cell_of_the_compound_scenarios_agrees_with_recovery(name, cut_mat
     assert report.side_assertion_failures == ()
     if name in MOVE_BEARING:
         assert report.named_tuple_cells_ran > 0
+    assert_accounting_identity(name, report)
 
 
 # The two directions of the specification named tuples, and where each is recorded: the

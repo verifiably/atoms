@@ -1,6 +1,9 @@
+import tomllib
 from pathlib import Path
 
 import atoms.core
+
+PYPROJECT = Path(__file__).parents[1] / "pyproject.toml"
 
 
 def test_py_typed_marker_present_in_source_package():
@@ -16,6 +19,25 @@ def test_py_typed_marker_present_in_fs_package():
 
     marker = Path(atoms.fs.__file__).with_name("py.typed")
     assert marker.is_file(), "PEP 561 py.typed marker must sit in atoms.fs"
+
+
+def test_py_typed_marker_present_in_persistence_cut_package():
+    import atoms.persistence_cut
+
+    marker = Path(atoms.persistence_cut.__file__).with_name("py.typed")
+    assert marker.is_file(), "PEP 561 py.typed marker must sit in atoms.persistence_cut"
+
+
+def test_every_shipped_subpackage_is_declared_as_an_import_name():
+    project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
+    assert project["import-names"] == [
+        "atoms.chain",
+        "atoms.coordinator",
+        "atoms.core",
+        "atoms.fs",
+        "atoms.persistence_cut",
+        "atoms.store",
+    ]
 
 
 def test_the_coordinator_command_module_exports_the_approved_public_names():
