@@ -128,6 +128,18 @@ def _settling_volume(cut_matrix, volume: Path) -> Path:
     return _rebuilt(next(cell for cell in cells if cell.cut > prepared), volume)
 
 
+def _entries_that(monkeypatch, *raised: BaseException | None) -> None:
+    """Each lease entry in turn raises its exception, or enters where that is `None`."""
+    opened, remaining = synthetic.open_lease, iter(raised)
+
+    def entered(*args, **kwargs) -> None:
+        if (fault := next(remaining)) is not None:
+            raise fault
+        opened(*args, **kwargs)
+
+    monkeypatch.setattr(synthetic, "open_lease", entered)
+
+
 @pytest.mark.parametrize(
     ("raised", "kind"),
     [(TransactionHalted("injected"), "halt"), (PermissionError("injected"), "refusal")],
@@ -138,24 +150,43 @@ def test_a_second_entry_that_does_not_resolve_is_a_violation(
     """The first entry settles the world and the second moves nothing, so only what the
     second entry raised can show the fault."""
     volume = _settling_volume(cut_matrix, ext4_volume / "guest-volume")
-    opened = synthetic.open_lease
-    entries: list[None] = []
+    _entries_that(monkeypatch, None, raised)
 
-    def second_fails(*args, **kwargs) -> None:
+    ended, changed = _violations(guest_init._recover_cell(volume))
+
+    assert ended.startswith(f"the second recovery entry ended in {kind}: ")
+    assert "injected" in ended
+    assert changed.startswith("the second pass gave ")
+
+
+def test_a_refusal_no_mode_explains_that_does_not_repeat_says_both(
+    cut_matrix, ext4_volume, monkeypatch
+) -> None:
+    volume = _settling_volume(cut_matrix, ext4_volume / "guest-volume")
+    _entries_that(monkeypatch, PermissionError("injected"), None)
+
+    ended, unexplained, changed = _violations(guest_init._recover_cell(volume))
+
+    assert ended.startswith("the first recovery entry ended in refusal: ")
+    assert unexplained.startswith("unexplained refusal with every mode accessible: ")
+    assert changed.startswith("first pass refused ")
+
+
+def test_a_second_entry_that_resolves_and_moves_the_world_is_a_violation(
+    cut_matrix, ext4_volume, monkeypatch
+) -> None:
+    volume = _settling_volume(cut_matrix, ext4_volume / "guest-volume")
+    opened, entries = synthetic.open_lease, []
+
+    def moves_the_second_time(*args, **kwargs) -> None:
+        opened(*args, **kwargs)
         entries.append(None)
         if len(entries) == 2:
-            raise raised
-        opened(*args, **kwargs)
+            (volume / "project" / "moved").write_bytes(b"")
 
-    monkeypatch.setattr(synthetic, "open_lease", second_fails)
+    monkeypatch.setattr(synthetic, "open_lease", moves_the_second_time)
 
-    violations = _violations(guest_init._recover_cell(volume))
-
-    assert len(entries) == 2
-    assert any(
-        text.startswith(f"the second recovery entry ended in {kind}: ") and "injected" in text
-        for text in violations
-    ), violations
+    assert _violations(guest_init._recover_cell(volume)) == ["the second pass moved the world"]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a leaf of any mode")
