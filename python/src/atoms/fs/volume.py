@@ -137,7 +137,7 @@ CERTIFIED_ALLOWLIST = DurabilityAllowlist(
                 ),
                 storage=StorageProfile(profile_id="flush-honoring-disk.v1"),
                 certification_ref=(
-                    "docs/certification/2026-11-29-ext4-linux-7.3.6-arch1-1.json"
+                    "docs/certification/2026-12-27-ext4-linux-7.3.6-arch1-1.json"
                 ),
             ),
             AllowlistEntry(

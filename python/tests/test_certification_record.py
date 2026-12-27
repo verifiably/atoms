@@ -508,22 +508,30 @@ def _refs_by_incompat() -> dict[str, str]:
     }
 
 
-def test_certified_refs_share_a_basename_but_not_a_path() -> None:
-    refs = _refs_by_incompat()
-    assert sorted(refs) == ["incompat=0x246", "incompat=0x2c6"]
-    plain, wide = refs["incompat=0x246"], refs["incompat=0x2c6"]
-    assert Path(plain).name == Path(wide).name
-    assert plain == "docs/certification/2026-11-29-ext4-linux-7.3.6-arch1-1.json"
-    assert wide == (
+# Two configurations certified for one kernel on one day share a basename, so only the
+# directory tells their records apart.
+_SAME_BASENAME_REFS = {
+    "incompat=0x246": "docs/certification/2026-11-29-ext4-linux-7.3.6-arch1-1.json",
+    "incompat=0x2c6": (
         "docs/certification/64bit/2026-11-29-ext4-linux-7.3.6-arch1-1.json"
-    )
+    ),
+}
+
+
+def test_certified_refs_name_each_configurations_own_record() -> None:
+    assert _refs_by_incompat() == {
+        "incompat=0x246": "docs/certification/2026-12-27-ext4-linux-7.3.6-arch1-1.json",
+        "incompat=0x2c6": (
+            "docs/certification/64bit/2026-11-29-ext4-linux-7.3.6-arch1-1.json"
+        ),
+    }
 
 
 def test_explicit_env_dir_binds_each_configuration_to_its_own_record(
     tmp_path: Path,
 ) -> None:
     env_dir = tmp_path / "cert"
-    refs = _refs_by_incompat()
+    refs = _SAME_BASENAME_REFS
     env = {"ATOMS_CERTIFICATION_DIR": str(env_dir), "PATH": ""}
     resolved = {
         incompat: _resolve_certification_ref(ref, root=tmp_path / "root", env=env)
@@ -556,7 +564,7 @@ def test_discovered_records_dir_binds_each_configuration_to_its_own_record(
     bin_dir = tmp_path / "bin"
     payload = json.dumps({"project": {"records": str(records_dir)}})
     _write_tasks_stub(bin_dir, f"printf '%s\\n' '{payload}'")
-    refs = _refs_by_incompat()
+    refs = _SAME_BASENAME_REFS
     resolved = {
         incompat: _resolve_certification_ref(
             ref, root=root, env={"PATH": str(bin_dir)}
