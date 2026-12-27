@@ -163,10 +163,11 @@ predicts the halt, the stored diagnostic matches it, the second entry repeats it
 file mode explains the refusal. The violation text carries the diagnostic.
 
 Records whose `atoms_commit` predates this rule in the harness were counted by a verifier
-that accepted a stable halt matching the model, and a refusal explained by a file mode.
-Their `violations` of `0` excludes neither, and the record holds nothing that could show
-one. This covers both current allowlist records, `ff23f711` and `e79be095` of 2026-11-29.
-Only a fresh sweep supplies that evidence.
+that accepted, in the first entry, a halt matching the model, a durably recorded halt
+raised before classification, and a repeated refusal explained by a file mode. It did not
+look at whether the second entry halted. Their `violations` of `0` excludes none of these,
+and the record holds nothing that could show one. This covers both current allowlist
+records, `ff23f711` and `e79be095` of 2026-11-29. Only a fresh sweep supplies that evidence.
 
 The resulting canonical JSON evidence file (`record_version = 1`, integer counts only,
 `zero_violations = true`, verified by `python/tests/test_certification_record.py` against
