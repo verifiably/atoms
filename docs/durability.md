@@ -166,10 +166,10 @@ Records whose `atoms_commit` predates this rule in the harness were counted by a
 that accepted, in the first entry, a halt matching the model, a durably recorded halt
 raised before classification, and a repeated refusal explained by a file mode. It did not
 look at whether the second entry halted. Their `violations` of `0` excludes none of these,
-and the record holds nothing that could show one. Of the current allowlist records, this
-covers the `incompat=0x2c6` one, `e79be095` of 2026-11-29. The `incompat=0x246` one,
-`672aea2` of 2026-12-27, was counted under this rule. Only a fresh sweep supplies that
-evidence.
+and the record holds nothing that could show one; only a fresh sweep supplies that
+evidence. Of the current allowlist records, this covers the `incompat=0x2c6` one,
+`e79be095` of 2026-11-29. The `incompat=0x246` one, `672aea2` of 2026-12-27, was counted
+with every halt and refusal as a violation.
 
 The resulting canonical JSON evidence file (`record_version = 1`, integer counts only,
 `zero_violations = true`, verified by `python/tests/test_certification_record.py` against
