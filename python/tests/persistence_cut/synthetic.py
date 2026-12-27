@@ -26,11 +26,11 @@ from atoms.persistence_cut.cells import (
     named_tuples,
 )
 from atoms.persistence_cut.judge import (
-    HALT,
-    REFUSAL,
+    FAILED,
+    OBSERVED,
     CellResult,
+    Outcome,
     RecoverySpy,
-    Refused,
     hook_outcome,
     run_cell,
     world_digest,
@@ -167,13 +167,13 @@ def open_lease(root: CutRoot, *, storage, monkeypatch, allowlist) -> None:
 
 def enter_lease(
     project_root: Path, metadata_root: Path, captured, *, storage, monkeypatch, allowlist
-) -> str:
+) -> Outcome:
     """One fresh lease entry, with its outcome read for a caller that judges a world
     itself: the certification guest, which recovers a mounted volume and not a cell.
 
     Appends each classification recovery made to `captured` (`judge.RecoverySpy`), and
-    returns `"resolved"` or `"halted"`, or raises `Refused` for an access refusal, as
-    `judge.hook_outcome` reads what the entry raised. Anything else propagates.
+    returns how the entry ended: `observed` where it resolved, or the `halt` or `refusal`
+    `judge.hook_outcome` reads off what it raised. Anything else propagates.
     """
     with monkeypatch.context() as patched:
         spy = RecoverySpy(patched)
@@ -186,14 +186,12 @@ def enter_lease(
             )
         except Exception as raised:
             outcome = hook_outcome(raised)
-            if outcome.kind == HALT:
-                return "halted"
-            if outcome.kind == REFUSAL:
-                raise Refused(outcome.reason) from raised
-            raise
+            if outcome.kind == FAILED:
+                raise
+            return outcome
         finally:
             captured.extend(spy.drain())
-    return "resolved"
+    return Outcome(OBSERVED)
 
 
 def cell_roots(ext4_volume: Path, slot: str) -> tuple[Path, Path]:

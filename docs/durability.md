@@ -125,8 +125,7 @@ The [consumer sweep](development.md#consumer-path-persistence-cuts) uses this as
 only for the effect's own live and staging or tombstone names. Production admission
 and the nine physical scenarios are unchanged. Neither caught workload tests undo
 of a completed file creation, deletion or replacement. Physical certification still
-requires no halt. A historical count of zero violations alone cannot prove that no
-guest halted.
+requires no halt, including one the recovery model agrees with.
 
 ## Crash-certification matrix
 
@@ -157,6 +156,17 @@ For every replayed block-log prefix across all nine scenarios, the harness runs
   (`initial_surface` when settled `"rolled-back"` or before registration, or `final_surface` when
   settled `"committed"`), with no leftover `.#~<txid>.*` scratch leaves.
 - `.#~chain/` and `atoms.db` agree on the transaction's terminal outcome.
+
+The harness enters recovery twice for each prefix and applies the first rule to both entries.
+An entry that ends in a halt or a refusal is a violation, even when the recovery model
+predicts the halt, the stored diagnostic matches it, the second entry repeats it, or a
+file mode explains the refusal. The violation text carries the diagnostic.
+
+Records whose `atoms_commit` predates this rule in the harness were counted by a verifier
+that accepted a stable halt matching the model, and a refusal explained by a file mode.
+Their `violations` of `0` excludes neither, and the record holds nothing that could show
+one. This covers both current allowlist records, `ff23f711` and `e79be095` of 2026-11-29.
+Only a fresh sweep supplies that evidence.
 
 The resulting canonical JSON evidence file (`record_version = 1`, integer counts only,
 `zero_violations = true`, verified by `python/tests/test_certification_record.py` against

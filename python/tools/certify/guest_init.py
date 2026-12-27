@@ -37,6 +37,7 @@ from atoms.fs.volume import (
     resolve_ext4_feature_masks,
     resolve_mount_entry,
 )
+from atoms.persistence_cut.judge import HALT, OBSERVED, REFUSAL, Outcome
 
 from . import focus
 from .images import _mkfs_features, clone
@@ -412,11 +413,23 @@ def _resolve_configuration(mountpoint: Path) -> VolumeConfiguration:
         os.close(descriptor)
 
 
+def _unresolved(entry: str, outcome: Outcome) -> list[str]:
+    """The violation an entry that did not resolve is, whatever else agrees about it.
+
+    `docs/durability.md` (Crash-certification matrix) forbids a halt and a refusal
+    outright. A halt the recovery model agrees with, or a refusal a denying mode explains,
+    is still one: the comparisons in `_recover_cell` add detail and excuse nothing.
+    """
+    if outcome.kind == OBSERVED:
+        return []
+    return [f"the {entry} recovery entry ended in {outcome.kind}: {outcome.reason}"]
+
+
 def _recover_cell(volume: Path) -> dict[str, object]:
+    """Recover a replayed prefix in two lease entries and list every violation."""
     from atoms.core.recovery import HaltPlan, TransactionState
     from atoms.fs.lock import acquire_project_lock
     from atoms.persistence_cut.judge import (
-        Refused,
         external_differences,
         inaccessible_paths,
         model_projection,
@@ -443,26 +456,20 @@ def _recover_cell(volume: Path) -> dict[str, object]:
         enter = partial(
             enter_lease, storage=storage, monkeypatch=monkeypatch, allowlist=allowlist
         )
-        refusal: str | None = None
-        halted = False
-        try:
-            halted = enter(project, metadata, captured) == "halted"
-        except Refused as refused:
-            refusal = str(refused)
-            if not inaccessible:
-                failures.append(f"unexplained refusal with every mode accessible: {refusal}")
+        first = enter(project, metadata, captured)
+        failures.extend(_unresolved("first", first))
+        halted = first.kind == HALT
+        if first.kind == REFUSAL and not inaccessible:
+            failures.append(f"unexplained refusal with every mode accessible: {first.reason}")
 
         world = world_tree(project, metadata)
         digest = world_digest(project, metadata)
-        if refusal is not None:
-            second_refusal: str | None = None
-            try:
-                enter(project, metadata, [])
-            except Refused as again:
-                second_refusal = str(again)
-            if second_refusal != refusal or world_digest(project, metadata) != digest:
+        if first.kind == REFUSAL:
+            second = enter(project, metadata, [])
+            failures.extend(_unresolved("second", second))
+            if second != first or world_digest(project, metadata) != digest:
                 failures.append(
-                    f"first pass refused {refusal!r}; second pass gave {second_refusal!r}"
+                    f"first pass refused {first.reason!r}; second pass gave {second!r}"
                 )
             return {"violations": failures, "classified": 0}
 
@@ -530,22 +537,19 @@ def _recover_cell(volume: Path) -> dict[str, object]:
         if facts["unindexed_blobs"]:
             failures.append(f"unindexed blobs survived reclamation: {facts['unindexed_blobs']}")
 
-        second_violation: str | None = None
-        try:
-            enter(project, metadata, [])
-        except Refused as refused:
-            second_violation = f"the second pass refused where the first resolved: {refused}"
-        if second_violation is None:
+        second = enter(project, metadata, [])
+        failures.extend(_unresolved("second", second))
+        if second != first:
+            failures.append(f"the second pass gave {second!r} where the first gave {first!r}")
+        if second.kind != REFUSAL:
             again = inspect(project, metadata, storage, allowlist)
             if again["projection"] != projection:
-                second_violation = (
+                failures.append(
                     f"the second pass moved the projection: {projection!r} -> "
                     f"{again['projection']!r}"
                 )
             elif world_digest(project, metadata) != digest:
-                second_violation = "the second pass moved the world"
-        if second_violation is not None:
-            failures.append(second_violation)
+                failures.append("the second pass moved the world")
     return {"violations": failures, "classified": len(captured)}
 
 

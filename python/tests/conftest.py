@@ -760,6 +760,7 @@ def exerciser_child(ext4_volume, test_storage_profile, monkeypatch):
 
     def run(name: str) -> dict:
         from atoms.fs.linux import LinuxBackend
+        from atoms.persistence_cut.judge import OBSERVED
         from tests.coordinator.test_coordinator_kill_matrix import _child
         from tests.persistence_cut.synthetic import durable_projection, enter_lease
 
@@ -777,7 +778,7 @@ def exerciser_child(ext4_volume, test_storage_profile, monkeypatch):
         with acquire_project_lock(LinuxBackend(), str(metadata)) as lock:
             allowlist = build_test_allowlist(lock, str(project), test_storage_profile)
         captured: list[tuple] = []
-        kind = enter_lease(
+        outcome = enter_lease(
             project,
             metadata,
             captured,
@@ -785,7 +786,7 @@ def exerciser_child(ext4_volume, test_storage_profile, monkeypatch):
             monkeypatch=monkeypatch,
             allowlist=allowlist,
         )
-        assert kind == "resolved", f"{name}: the second pass halted"
+        assert outcome.kind == OBSERVED, f"{name}: the second pass ended in {outcome}"
         assert captured == [], (
             f"{name}: the second pass took a recovery action over a settled record"
         )

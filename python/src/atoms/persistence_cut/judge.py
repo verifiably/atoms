@@ -252,35 +252,6 @@ def model_projection(snapshot, plan) -> tuple:
     )
 
 
-class Refused(Exception):
-    """A lease entry the reconstructed world's own durable modes made impossible.
-
-    A reconstructed world can hold an object whose durable mode denies the engine the
-    access it needs -- a mode-`0` workspace, chain-staging file, or effect-scratch file.
-    The engine meets those with an access refusal (`PermissionError`, or a typed
-    `ChainStateInvalid`/`MetadataStoreInvalid` naming the unreadable leaf) rather than a
-    recovery plan, and never reaches `classify_recovery`.
-
-    **Post-ruling scope (2026-08-15).** This used to be ~48% of every sweep, because a
-    creation's mode was an independently tearing unit and half the product dropped it.
-    Contract:  creation-mode ruling deleted that class outright, and the bucket now
-    measures **0 on every minimal scenario**. What can still reach it is a mode *change*
-    to a denying mode (`set_mode`/`repair_entry_mode` are the only remaining sources) --
-    which no current scenario performs. The machinery is kept rather than deleted
-    because it is the guard that turns such a world into an explicit, explained outcome
-    instead of a raw traceback out of a sweep; if `refused_cells` starts counting again,
-    a mode-changing scenario (or a regression) is what put it there.
-    Such a cell still carries a real obligation -- the refusal must be deterministic and
-    must not mutate the world further -- which is what `run_cell` asserts for it. A
-    refusal that NO inaccessible object in the reconstructed world explains is a
-    side-assertion failure, not an accepted outcome: `run_cell` checks the explanation
-    rather than trusting the exception type.
-
-    `run_cell` reads a refusal off whatever the hook raised (`hook_outcome`); this type is
-    what a caller that enters a lease itself raises for one.
-    """
-
-
 OBSERVED = "observed"
 HALT = "halt"
 REFUSAL = "refusal"
